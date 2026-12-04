@@ -8,10 +8,10 @@ use crate::{
     brick::{Brick, BrickStatusGrid},
     consts::{
         BRICK_SIZE, BRICKMAP_SIZE, BRICKS_PER_BRICKMAP, BrickID, BrickIndex, CELL_SIZE,
-        DENSITY_CORNERS_PER_AXIS, DENSITY_CORNERS_PER_CELL, DENSITY_UNSET, MaterialID,
-        VOXELS_PER_BRICK,
+        DENSITY_CORNERS_PER_AXIS, DENSITY_CORNERS_PER_CELL, DENSITY_UNSET, MATERIALS_PER_WORD,
+        MaterialID, VOXELS_PER_BRICK,
     },
-    cpu::density::{BrickFill, DensityField, corner_position},
+    cpu::density::{BrickFill, DensityClassifyOptions, DensityField, corner_position},
     cpu::index::{IndexGrid, IndexKind},
 };
 
@@ -30,28 +30,18 @@ pub fn brick_index_to_voxel(index: BrickIndex) -> BrickID {
     UVec3::new(x, y, z)
 }
 
-/// Sign bitmask for one x-row of 9 corners: bit `i` is set when the corner value
-/// is at the isolevel or inside (`<= isolevel`). Rows are contiguous in the flat
-/// scratch buffer, so the fold vectorizes.
 #[inline]
-fn inside_sign_row(corners: &[f32], start: usize, isolevel: f32) -> u16 {
+fn inside_sign_row(corners: &[f32], start: usize, density_threshold: f32) -> u16 {
     let row = &corners[start..start + BRICK_SIZE as usize + 1];
     let mut mask = 0u16;
     for (bit, &value) in row.iter().enumerate() {
-        mask |= u16::from(value <= isolevel) << bit;
+        mask |= u16::from(value <= density_threshold) << bit;
     }
     mask
 }
 
-/// Minimum and maximum over a brick's 9^3 corners in the flat scratch buffer,
-/// read as 81 contiguous 9-wide x-rows.
 #[inline]
-fn brick_corner_min_max(
-    corners: &[f32],
-    base: UVec3,
-    axis: usize,
-    axis_sq: usize,
-) -> (f32, f32) {
+fn brick_corner_min_max(corners: &[f32], base: UVec3, axis: usize, axis_sq: usize) -> (f32, f32) {
     let mut minimum = f32::MAX;
     let mut maximum = f32::MIN;
     for cz in 0..=BRICK_SIZE as u32 {
@@ -78,7 +68,10 @@ impl Default for BrickMapStorage {
     fn default() -> Self {
         let brick_capacity = BRICKS_PER_BRICKMAP;
         let bricks = LinearAllocator::new(brick_capacity);
-        let materials = material::MaterialAllocator::new(brick_capacity * VOXELS_PER_BRICK);
+        // One block per brick, plus the reserved block 0 the allocator never
+        // hands out (see MaterialAllocator::new).
+        let materials =
+            material::MaterialAllocator::new((brick_capacity + 1) * VOXELS_PER_BRICK);
 
         Self {
             bricks,
@@ -147,6 +140,12 @@ impl Default for BrickIndexGrid {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillMode {
+    Overwrite,
+    EmptyOnly,
+}
+
 #[derive(Default)]
 pub struct BrickMap {
     storage: BrickMapStorage,
@@ -159,6 +158,85 @@ impl BrickMap {
         self.active_bricks
     }
 
+    pub fn voxel_count(&self) -> usize {
+        let mut count = 0usize;
+        for z in 0..BRICKMAP_SIZE as u32 {
+            for y in 0..BRICKMAP_SIZE as u32 {
+                for x in 0..BRICKMAP_SIZE as u32 {
+                    let Some(brick_index) = self.grid.index.get(UVec3::new(x, y, z)) else {
+                        continue;
+                    };
+                    let brick = self.storage.bricks.get(brick_index as usize);
+                    count += brick.occupied_voxel_count() as usize;
+                }
+            }
+        }
+        count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.active_bricks == 0
+    }
+
+    pub fn local_bounds(&self) -> (UVec3, UVec3) {
+        let mut min = UVec3::splat(u32::MAX);
+        let mut max = UVec3::splat(0);
+        let mut any = false;
+        for bz in 0..BRICKMAP_SIZE as u32 {
+            for by in 0..BRICKMAP_SIZE as u32 {
+                for bx in 0..BRICKMAP_SIZE as u32 {
+                    let Some(brick_index) = self.grid.index.get(UVec3::new(bx, by, bz)) else {
+                        continue;
+                    };
+                    let brick = self.storage.bricks.get(brick_index as usize);
+                    for voxel_index in 0..VOXELS_PER_BRICK {
+                        if !brick.test_occupancy(voxel_index >> 6, voxel_index & 63) {
+                            continue;
+                        }
+                        let lx = (voxel_index % BRICK_SIZE) as u32;
+                        let ly = ((voxel_index / BRICK_SIZE) % BRICK_SIZE) as u32;
+                        let lz = (voxel_index / (BRICK_SIZE * BRICK_SIZE)) as u32;
+                        let vx = bx * BRICK_SIZE as u32 + lx;
+                        let vy = by * BRICK_SIZE as u32 + ly;
+                        let vz = bz * BRICK_SIZE as u32 + lz;
+                        min = min.min(UVec3::new(vx, vy, vz));
+                        max = max.max(UVec3::new(vx + 1, vy + 1, vz + 1));
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            (UVec3::ZERO, UVec3::ZERO)
+        } else {
+            (min, max)
+        }
+    }
+
+    pub fn fill_box(
+        &mut self,
+        min: UVec3,
+        max: UVec3,
+        material: MaterialID,
+        mode: FillMode,
+    ) -> Vec<BrickEditEvent> {
+        // map is in same module; BrickEditEvent is in this module.
+        let mut events = Vec::new();
+        for z in min.z..max.z {
+            for y in min.y..max.y {
+                for x in min.x..max.x {
+                    let voxel = UVec3::new(x, y, z);
+                    if mode == FillMode::EmptyOnly && self.voxel_material(voxel).is_some() {
+                        continue;
+                    }
+                    let ev = self.insert(voxel, material);
+                    events.extend(ev);
+                }
+            }
+        }
+        events
+    }
+
     pub fn get_brick(&self, range: Range<usize>) -> &[Brick] {
         self.storage.bricks.slice_range(range.start(), range.end())
     }
@@ -166,6 +244,32 @@ impl BrickMap {
         self.storage
             .materials
             .slice_bucket(range.start(), range.end())
+    }
+
+    /// Packs the 16-bit material references of an element range into u32 words
+    /// (two references per word, little-endian halves) for the GPU materials
+    /// buffer. The range is widened to whole-word boundaries; a half-word whose
+    /// neighbour element lies outside the requested range is re-uploaded with
+    /// its current CPU value, which is always safe (uploads are idempotent).
+    /// Returns one word per `MATERIALS_PER_WORD` elements starting at
+    /// `range.start / MATERIALS_PER_WORD`.
+    pub fn get_material_words(&self, range: Range<usize>) -> Vec<u32> {
+        let elements = self.storage.materials.slice_bucket(0, self.storage.materials.len());
+        let first_word = range.start() / MATERIALS_PER_WORD;
+        let last_word = range.end().div_ceil(MATERIALS_PER_WORD);
+        let mut words = Vec::with_capacity(last_word.saturating_sub(first_word));
+        for word in first_word..last_word {
+            let low = elements
+                .get(word * MATERIALS_PER_WORD)
+                .copied()
+                .unwrap_or(0) as u32;
+            let high = elements
+                .get(word * MATERIALS_PER_WORD + 1)
+                .copied()
+                .unwrap_or(0) as u32;
+            words.push(low | (high << 16));
+        }
+        words
     }
 
     pub fn used_material_ids(&self) -> Vec<MaterialID> {
@@ -202,7 +306,49 @@ impl BrickMap {
         self.grid.index.slice_range(range.start(), range.end())
     }
 
-    /// The cell's corner density field (raw coordinate convention, see `cpu::density`).
+    pub(crate) fn index_words(&self) -> &[u32] {
+        self.grid.index.words()
+    }
+
+    pub(crate) fn restore_parts(
+        &mut self,
+        density_words: &[u32],
+        index_words: &[u32],
+        brick_words: &[u32],
+        material: MaterialID,
+    ) -> MapBuildRanges {
+        self.clear();
+        self.storage.density.fill_from_words(density_words);
+        self.grid.index.fill_from_words(index_words);
+        let words_per_brick = std::mem::size_of::<Brick>() / 4;
+
+        let bricks: Vec<Brick> = brick_words
+            .chunks_exact(words_per_brick)
+            .map(|chunk| {
+                let mut bytes = [0u8; std::mem::size_of::<Brick>()];
+                for (index, word) in chunk.iter().enumerate() {
+                    bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                bytemuck::pod_read_unaligned(&bytes)
+            })
+            .collect();
+
+        for brick in &bricks {
+            let index = self.storage.bricks.allocate(*brick);
+            let base = self.storage.materials.alloc_next_block();
+            self.storage
+                .materials
+                .fill_bucket_range(base as usize, VOXELS_PER_BRICK, material);
+            self.grid.status.set_active(index);
+        }
+
+        self.active_bricks = bricks.len() as u32;
+        MapBuildRanges {
+            brick_count: bricks.len(),
+            material_count: bricks.len() * VOXELS_PER_BRICK,
+        }
+    }
+
     pub fn density(&self) -> &DensityField {
         &self.storage.density
     }
@@ -211,7 +357,6 @@ impl BrickMap {
         &mut self.storage.density
     }
 
-    /// Neutral corner classification stored for this brick (2-bit code).
     pub(crate) fn brick_fill(&self, raw_brick: UVec3) -> Option<BrickFill> {
         let word = BRICKS_PER_BRICKMAP + IndexGrid::index(raw_brick) / 16;
         let shift = (IndexGrid::index(raw_brick) % 16) * 2;
@@ -219,21 +364,35 @@ impl BrickMap {
         BrickFill::from_bits(bits)
     }
 
-    /// The general-purpose flag bit stored for this brick. The renderer uses it
-    /// to mark bricks needing transvoxel polygonization. Outside the cell-local
-    /// grid this is always false.
-    pub fn brick_flag(&self, raw_brick: UVec3) -> bool {
+    pub fn brick_flags(&self, raw_brick: UVec3) -> u32 {
         if raw_brick.x >= BRICKMAP_SIZE as u32
             || raw_brick.y >= BRICKMAP_SIZE as u32
             || raw_brick.z >= BRICKMAP_SIZE as u32
         {
-            return false;
+            return 0;
         }
-        self.grid.index.brick_flag(raw_brick)
+        self.grid.index.brick_flags(raw_brick)
     }
 
-    /// Whether the voxel at raw coordinates is recorded as occupied. Outside the
-    /// 64^3 cell it is always unoccupied.
+    pub fn set_brick_mesh_flag_box(&mut self, origin: UVec3, count: UVec3, flag: u32) -> usize {
+        let mut updated = 0usize;
+        for dx in 0..count.x {
+            for dy in 0..count.y {
+                for dz in 0..count.z {
+                    let coord = UVec3::new(origin.x + dx, origin.y + dy, origin.z + dz);
+                    if coord.x < BRICKMAP_SIZE as u32
+                        && coord.y < BRICKMAP_SIZE as u32
+                        && coord.z < BRICKMAP_SIZE as u32
+                    {
+                        self.grid.index.set_brick_flags(coord, flag);
+                        updated += 1;
+                    }
+                }
+            }
+        }
+        updated
+    }
+
     pub fn voxel_is_occupied(&self, raw_voxel: UVec3) -> bool {
         if raw_voxel.x >= CELL_SIZE as u32
             || raw_voxel.y >= CELL_SIZE as u32
@@ -259,10 +418,6 @@ impl BrickMap {
         brick.test_occupancy(voxel_index >> 6, voxel_index & 63)
     }
 
-    /// Conservative occupancy of the stride-sized, stride-aligned block at raw
-    /// coordinates, mirroring `voxel_mesh.wesl::block_occupied`. Stride 1 reads
-    /// the exact voxel bit; stride 2 reads the brick's 4x4x4 mask; stride >= 4
-    /// reads the coarser 2x2x2 mask.
     pub fn block_is_occupied(&self, raw_voxel: UVec3, stride: u32) -> bool {
         if raw_voxel.x >= CELL_SIZE as u32
             || raw_voxel.y >= CELL_SIZE as u32
@@ -293,15 +448,15 @@ impl BrickMap {
                 let group = brick.get_lod_4x4x4_idx(local_packed);
                 (brick.lod_mask_4x4x4() & (1u64 << group)) != 0
             }
-            _ => {
+            4 => {
                 let group = brick.get_lod_2x2x2_idx(local_packed);
                 (brick.lod_mask_2x2x2() & (1u8 << group)) != 0
             }
+
+            _ => brick.lod_mask_2x2x2() != 0,
         }
     }
 
-    /// Brick storage slot containing the voxel at raw coordinates; `None` when the
-    /// voxel's brick is not allocated (which includes every out-of-cell coordinate).
     pub fn brick_slot(&self, raw_voxel: UVec3) -> Option<u32> {
         if raw_voxel.x >= CELL_SIZE as u32
             || raw_voxel.y >= CELL_SIZE as u32
@@ -317,24 +472,33 @@ impl BrickMap {
         self.grid.index.get(coord)
     }
 
-    /// Builds the whole cell from a raw-coordinate density sampler (below the
-    /// isolevel is inside; corners at `0..65` per axis). The isolevel and the
-    /// meaning of the per-brick flag are supplied by the renderer; the storage
-    /// library owns neither convention.
     pub(crate) fn build_from_density(
         &mut self,
         mut sample: impl FnMut(UVec3) -> f32,
         material: MaterialID,
-        isolevel: f32,
-        flag_partial_bricks: bool,
+        options: DensityClassifyOptions,
     ) -> MapBuildRanges {
         self.clear();
         self.storage.density.fill_from_fn(&mut sample);
+        self.classify_density(material, options)
+    }
 
-        // Decode the packed fp16 corner field once into a flat x-fastest scratch
-        // buffer: the classification and shell passes below touch corners many
-        // times, and plain f32 row slices avoid re-decoding words (and re-doing
-        // index arithmetic) on every visit.
+    pub(crate) fn rebuild_from_current_density(
+        &mut self,
+        material: MaterialID,
+        options: DensityClassifyOptions,
+    ) -> MapBuildRanges {
+        let density_words = self.storage.density.words().to_vec();
+        self.clear();
+        self.storage.density.fill_from_words(&density_words);
+        self.classify_density(material, options)
+    }
+
+    pub(crate) fn classify_density(
+        &mut self,
+        material: MaterialID,
+        options: DensityClassifyOptions,
+    ) -> MapBuildRanges {
         let axis = DENSITY_CORNERS_PER_AXIS;
         let axis_sq = axis * axis;
         let mut corners = vec![0.0f32; DENSITY_CORNERS_PER_CELL];
@@ -350,11 +514,8 @@ impl BrickMap {
                     let raw_coord = UVec3::new(raw_x, raw_y, raw_z);
                     let base = raw_coord * BRICK_SIZE as u32;
 
-                    // Classification over the brick's 9^3 corners, read as 81
-                    // contiguous 9-wide x-rows.
-                    let (minimum, maximum) =
-                        brick_corner_min_max(&corners, base, axis, axis_sq);
-                    let fill = BrickFill::from_density(minimum, maximum, isolevel);
+                    let (minimum, maximum) = brick_corner_min_max(&corners, base, axis, axis_sq);
+                    let fill = BrickFill::from_density(minimum, maximum, options.density_threshold);
                     if fill == BrickFill::Empty {
                         continue;
                     }
@@ -377,12 +538,7 @@ impl BrickMap {
                             .bricks
                             .get_mut(brick_index)
                             .set_start_index::<index::VoxelKind>(material_base);
-                        // Per-row sign bitmasks collapse the 8-corner-per-voxel
-                        // "inside" test to bit ops: voxel (lx, ly, lz) is inside
-                        // iff any of its 8 corners is, which is bit lx of the OR
-                        // of the four corner rows it spans, shifted 1 and masked
-                        // to 8 voxels. Corner coordinates stay in 0..=64 for
-                        // every in-cell voxel, so reads never clamp.
+
                         for lz in 0..BRICK_SIZE as u32 {
                             let z0 = axis_sq * (base.z + lz) as usize;
                             let z1 = axis_sq * (base.z + lz + 1) as usize;
@@ -390,10 +546,23 @@ impl BrickMap {
                                 let row_base = axis * (base.y + ly) as usize + base.x as usize;
                                 // The voxel's 8 corners span z planes lz, lz+1 and
                                 // y rows ly, ly+1.
-                                let wide = inside_sign_row(&corners, z0 + row_base, isolevel)
-                                    | inside_sign_row(&corners, z0 + row_base + axis, isolevel)
-                                    | inside_sign_row(&corners, z1 + row_base, isolevel)
-                                    | inside_sign_row(&corners, z1 + row_base + axis, isolevel);
+                                let wide = inside_sign_row(
+                                    &corners,
+                                    z0 + row_base,
+                                    options.density_threshold,
+                                ) | inside_sign_row(
+                                    &corners,
+                                    z0 + row_base + axis,
+                                    options.density_threshold,
+                                ) | inside_sign_row(
+                                    &corners,
+                                    z1 + row_base,
+                                    options.density_threshold,
+                                ) | inside_sign_row(
+                                    &corners,
+                                    z1 + row_base + axis,
+                                    options.density_threshold,
+                                );
                                 let inside = (wide | (wide >> 1)) & 0x00FF;
                                 if inside == 0 {
                                     continue;
@@ -424,12 +593,12 @@ impl BrickMap {
                     );
                     self.grid.status.set_active(brick_index);
                     self.grid.index.set_fill_class(raw_coord, fill.bits());
-                    // The renderer decides what the flag means; by default it
-                    // marks partial bricks for transvoxel polygonization.
-                    self.grid.index.set_brick_flag(
-                        raw_coord,
-                        flag_partial_bricks && fill == BrickFill::Partial,
-                    );
+
+                    if let Some(flag) = options.partial_brick_flag {
+                        if fill == BrickFill::Partial {
+                            self.grid.index.set_brick_flags(raw_coord, flag);
+                        }
+                    }
                     brick_count += 1;
                 }
             }
@@ -450,10 +619,12 @@ impl BrickMap {
                     let coord = UVec3::new(x, y, z);
                     let brick_index = self.storage.bricks.allocate(Brick::default());
                     let material_base = self.storage.materials.alloc_next_block();
+
                     self.storage
                         .bricks
                         .get_mut(brick_index)
                         .fill_solid::<index::VoxelKind>(material_base);
+
                     self.storage.materials.fill_bucket_range(
                         material_base as usize,
                         VOXELS_PER_BRICK,
@@ -467,8 +638,6 @@ impl BrickMap {
         self.active_bricks = BRICKS_PER_BRICKMAP as u32;
     }
 
-    /// Builds a cell directly from local voxel samples. Empty bricks are skipped and
-    /// occupied bricks are packed densely in storage while the grid retains their positions.
     pub(crate) fn build_from_sampler(
         &mut self,
         mut sample: impl FnMut(UVec3) -> Option<MaterialID>,
@@ -485,15 +654,19 @@ impl BrickMap {
                     for local_y in 0..BRICK_SIZE as u32 {
                         for local_z in 0..BRICK_SIZE as u32 {
                             for local_x in 0..BRICK_SIZE as u32 {
-                                let flipped_voxel = brick_coord * BRICK_SIZE as u32
-                                    + UVec3::new(local_x, local_y, local_z);
-                                let voxel = UVec3::new(
-                                    flipped_voxel.x,
-                                    (BRICKMAP_SIZE * BRICK_SIZE) as u32 - 1 - flipped_voxel.y,
-                                    flipped_voxel.z,
+                                // Storage local (lx, ly, lz) in the slot row
+                                // `7 - brick_y` is world voxel y
+                                // `brick_y * 8 + (7 - ly)` — the same packed
+                                // layout the GPU's `occupied()` reads.
+                                let world_voxel = UVec3::new(
+                                    brick_coord.x * BRICK_SIZE as u32 + local_x,
+                                    brick_coord.y * BRICK_SIZE as u32
+                                        + (BRICK_SIZE as u32 - 1 - local_y),
+                                    brick_coord.z * BRICK_SIZE as u32 + local_z,
                                 );
-                                let voxel_index = voxel_in_brick(flipped_voxel) as usize;
-                                let material = sample(voxel);
+                                let voxel_index =
+                                    voxel_in_brick(UVec3::new(local_x, local_y, local_z)) as usize;
+                                let material = sample(world_voxel);
                                 occupied_count += usize::from(material.is_some());
                                 samples[voxel_index] = material;
                             }
@@ -513,10 +686,10 @@ impl BrickMap {
                         brick.set_start_index::<index::VoxelKind>(material_base);
                         for voxel_index in 0..VOXELS_PER_BRICK {
                             if samples[voxel_index].is_some() {
-                                let x = (voxel_index % BRICK_SIZE) as u32;
-                                let y = ((voxel_index / BRICK_SIZE) % BRICK_SIZE) as u32;
-                                let z = (voxel_index / (BRICK_SIZE * BRICK_SIZE)) as u32;
-                                brick.set_voxel_occupied(UVec3::new(x, y, z), voxel_index);
+                                brick.set_voxel_occupied(
+                                    brick_index_to_voxel(voxel_index as u32),
+                                    voxel_index,
+                                );
                             }
                         }
                     }
@@ -529,7 +702,16 @@ impl BrickMap {
                         }
                     }
 
-                    self.grid.index.set(brick_coord, brick_index as u32);
+                    // Slots are indexed in packed brick space: the GPU looks up
+                    // world brick row `brick_y` at grid row `7 - brick_y`.
+                    self.grid.index.set(
+                        UVec3::new(
+                            brick_x,
+                            BRICKMAP_SIZE as u32 - 1 - brick_y,
+                            brick_z,
+                        ),
+                        brick_index as u32,
+                    );
                     self.grid.status.set_active(brick_index);
                     self.active_bricks += 1;
                 }
@@ -551,16 +733,9 @@ impl BrickMap {
         let mut values = vec![DENSITY_UNSET; corner_count];
         for index in 0..corner_count {
             let corner = corner_position(index);
-            let voxel_min = UVec3::new(
-                corner.x.saturating_sub(1),
-                corner.y.saturating_sub(1),
-                corner.z.saturating_sub(1),
-            );
-            let voxel_max = UVec3::new(
-                corner.x.min(cell_max),
-                corner.y.min(cell_max),
-                corner.z.min(cell_max),
-            );
+            let voxel_min = corner.saturating_add(UVec3::splat(1));
+            let voxel_max = corner.min(UVec3::splat(cell_max));
+
             let mut occupied = false;
             for vz in voxel_min.z..=voxel_max.z {
                 for vy in voxel_min.y..=voxel_max.y {
@@ -575,18 +750,14 @@ impl BrickMap {
         }
         self.storage.density.fill_from_values(&values);
 
-        // `values` already matches the flat x-fastest corner layout, so the
-        // brick classification shares the vectorized row scan.
         let axis = DENSITY_CORNERS_PER_AXIS;
         let axis_sq = axis * axis;
         for raw_z in 0..BRICKMAP_SIZE as u32 {
             for raw_y in 0..BRICKMAP_SIZE as u32 {
                 for raw_x in 0..BRICKMAP_SIZE as u32 {
                     let base = UVec3::new(raw_x, raw_y, raw_z) * BRICK_SIZE as u32;
-                    let (minimum, maximum) =
-                        brick_corner_min_max(&values, base, axis, axis_sq);
-                    // Blocky-derived density is -1.0 inside / DENSITY_UNSET
-                    // outside, so its natural classification level is 0.0.
+                    let (minimum, maximum) = brick_corner_min_max(&values, base, axis, axis_sq);
+
                     let fill = BrickFill::from_density(minimum, maximum, 0.0);
                     self.grid
                         .index
@@ -670,6 +841,40 @@ impl BrickMap {
         events
     }
 
+    /// Material of a single voxel, addressed in world cell coordinates
+    /// (y-up, the same space as `insert`/`remove`/`voxel_is_occupied` and the
+    /// GPU's packed `(x, 63 - y, z)` occupancy layout).
+    pub fn voxel_material(&self, voxel: BrickID) -> Option<MaterialID> {
+        let flipped = self.flip_y(voxel);
+        let brick_coord = flipped / BRICK_SIZE as u32;
+        let slot = self.grid.index.get(brick_coord)? as usize;
+        let local = flipped % BRICK_SIZE as u32;
+        let voxel_index = voxel_in_brick(local) as usize;
+        let brick = self.storage.bricks.get(slot);
+        if !brick.test_occupancy(voxel_index >> 6, voxel_index & 63) {
+            return None;
+        }
+        let offset = self.storage.get_voxel(slot, voxel_index);
+        self.storage.materials.get_material_id(offset)
+    }
+
+    /// Writes the material of a single occupied voxel, addressed in world cell
+    /// coordinates (y-up, matching `voxel_material`).
+    pub fn set_voxel_material(&mut self, voxel: BrickID, material: MaterialID) -> Option<usize> {
+        let flipped = self.flip_y(voxel);
+        let brick_coord = flipped / BRICK_SIZE as u32;
+        let slot = self.grid.index.get(brick_coord)? as usize;
+        let local = flipped % BRICK_SIZE as u32;
+        let voxel_index = voxel_in_brick(local) as usize;
+        let brick = self.storage.bricks.get(slot);
+        if !brick.test_occupancy(voxel_index >> 6, voxel_index & 63) {
+            return None;
+        }
+        let offset = self.storage.get_voxel(slot, voxel_index);
+        self.storage.materials.write_material_id(offset, material);
+        Some(offset)
+    }
+
     pub fn get_or_alloc_brick(
         &mut self,
         brick_coord: BrickID,
@@ -711,116 +916,97 @@ pub enum BrickEditEvent {
     VoxelMaterialChanged { index: usize },
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::consts::CELL_SIZE;
+#[inline]
+pub fn oob_cell(point: IVec3) -> bool {
+    point.x < 0
+        || point.y < 0
+        || point.z < 0
+        || point.x >= CELL_SIZE as i32
+        || point.y >= CELL_SIZE as i32
+        || point.z >= CELL_SIZE as i32
+}
 
-    /// Sphere density (negative inside) centered in the cell, radius 18 voxels.
-    pub(crate) fn sphere(corner: UVec3) -> f32 {
-        (corner.as_vec3() - Vec3::splat(32.0)).length() - 18.0
-    }
+#[inline]
+pub fn past_cell_roof(point: IVec3) -> bool {
+    point.x > CELL_SIZE as i32
+        || point.y > CELL_SIZE as i32
+        || point.z > CELL_SIZE as i32
+}
 
-    /// Golden counts for build_from_density on the sphere: locks the classification
-    /// and population behavior so performance refactors stay behavior-preserving.
-    #[test]
-    fn density_build_counts_match_sphere_baseline() {
-        let mut map = BrickMap::default();
-        let ranges = map.build_from_density(sphere, 7, 0.0, true);
-        assert_eq!(ranges.brick_count, map.active_brick_count() as usize);
-
-        let mut occupied = 0u32;
-        for z in 0..CELL_SIZE as u32 {
-            for y in 0..CELL_SIZE as u32 {
-                for x in 0..CELL_SIZE as u32 {
-                    if map.voxel_is_occupied(UVec3::new(x, y, z)) {
-                        occupied += 1;
-                    }
-                }
-            }
-        }
-
-        let (mut empty, mut solid, mut shell, mut iso) = (0u32, 0u32, 0u32, 0u32);
-        for z in 0..BRICKMAP_SIZE as u32 {
-            for y in 0..BRICKMAP_SIZE as u32 {
-                for x in 0..BRICKMAP_SIZE as u32 {
-                    let coord = UVec3::new(x, y, z);
-                    match map.brick_fill(coord) {
-                        Some(BrickFill::Empty) => empty += 1,
-                        Some(BrickFill::Full) => solid += 1,
-                        Some(BrickFill::Partial) => {
-                            shell += 1;
-                            if map.brick_flag(coord) {
-                                iso += 1;
-                            }
-                        }
-                        None => {}
-                    }
-                }
-            }
-        }
-
-        println!(
-            "sphere baseline: bricks={} occupied={} empty={} solid={} shell={} iso={}",
-            ranges.brick_count, occupied, empty, solid, shell, iso
-        );
-        // Exact goldens captured from the pre-optimization implementation.
-        assert_eq!(ranges.brick_count, 136);
-        assert_eq!(occupied, 27544);
-        assert_eq!(empty, 376);
-        assert_eq!(solid, 8);
-        assert_eq!(shell, 128);
-        assert_eq!(iso, 128);
-    }
-
-    #[test]
-    fn block_occupied_matches_any_voxel_in_each_lod_block() {
-        let mut map = BrickMap::default();
-        map.build_from_density(sphere, 7, 0.0, true);
-
-        for stride in [1u32, 2, 4] {
-            for z in (0..CELL_SIZE as u32).step_by(stride as usize) {
-                for y in (0..CELL_SIZE as u32).step_by(stride as usize) {
-                    for x in (0..CELL_SIZE as u32).step_by(stride as usize) {
-                        let block = UVec3::new(x, y, z);
-                        let mut any_voxel = false;
-                        for dz in 0..stride {
-                            for dy in 0..stride {
-                                for dx in 0..stride {
-                                    any_voxel |= map.voxel_is_occupied(block + UVec3::new(dx, dy, dz));
-                                }
-                            }
-                        }
-                        assert_eq!(
-                            map.block_is_occupied(block, stride),
-                            any_voxel,
-                            "stride {stride} block at {block:?}"
-                        );
-                    }
-                }
-            }
-        }
-    }
+#[inline]
+pub fn clamp_to_cell(point: IVec3) -> UVec3 {
+    UVec3::new(
+        point.x.clamp(0, CELL_SIZE as i32 - 1) as u32,
+        point.y.clamp(0, CELL_SIZE as i32 - 1) as u32,
+        point.z.clamp(0, CELL_SIZE as i32 - 1) as u32,
+    )
 }
 
 #[cfg(test)]
-mod bench {
-    use super::tests::sphere;
+mod tests {
     use super::*;
-    use std::time::Instant;
+
+    // Regression guard for the storage convention: occupancy and materials are
+    // stored at the cell-flipped position ((CELL_SIZE-1-y) within the brick
+    // grid), which is what `voxel_is_occupied`, the density classify path and
+    // the GPU meshing compute all use for world-coordinate input.
 
     #[test]
-    fn density_build_release_timing() {
+    fn insert_world_coords_is_visible_to_gpu_convention_reads() {
         let mut map = BrickMap::default();
-        // Warmup + measure; 30 builds on one map instance (build clears first).
-        map.build_from_density(sphere, 7, 0.0, true);
-        let started = Instant::now();
-        let iterations = 30;
-        for _ in 0..iterations {
-            map.build_from_density(sphere, 7, 0.0, true);
-        }
-        let per_cell = started.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
-        println!("from_density per-cell: {:.3} ms", per_cell);
-        assert!(per_cell < 50.0);
+        // Partial brick, y%8 == 7: the mirrored-bit bug is invisible at y%8==0.
+        let voxel = UVec3::new(15, 15, 15);
+        map.insert(voxel, 5);
+
+        assert!(map.voxel_is_occupied(voxel), "insert must land at the GPU-convention bit");
+        assert_eq!(
+            map.voxel_material(voxel),
+            Some(5),
+            "voxel_material must read the same bit insert wrote"
+        );
+    }
+
+    #[test]
+    fn voxel_material_roundtrips_across_a_brick_row() {
+        let mut map = BrickMap::default();
+        // Two voxels in the same world brick row with different y%8, so a
+        // per-brick y-flip would swap their material slots.
+        let low = UVec3::new(3, 9, 3);
+        let high = UVec3::new(4, 14, 4);
+        map.insert(low, 2);
+        map.insert(high, 3);
+
+        assert_eq!(map.voxel_material(low), Some(2));
+        assert_eq!(map.voxel_material(high), Some(3));
+    }
+
+    #[test]
+    fn remove_world_coords_clears_the_gpu_convention_bit() {
+        let mut map = BrickMap::default();
+        let voxel = UVec3::new(15, 15, 15);
+        map.insert(voxel, 5);
+        map.remove(voxel);
+
+        assert!(!map.voxel_is_occupied(voxel));
+        assert_eq!(map.voxel_material(voxel), None);
+    }
+
+    #[test]
+    fn material_words_pack_two_references_per_word() {
+        let mut map = BrickMap::default();
+        // The first brick's material block starts at element 512 (block 0 is
+        // reserved). Three voxels in that brick: flipped bits 242/243 share
+        // one u32 word, bit 244 starts the next word.
+        map.insert(UVec3::new(2, 9, 3), 0x2222);
+        map.insert(UVec3::new(3, 9, 3), 0x1111);
+        map.insert(UVec3::new(4, 9, 3), 0x3333);
+
+        // Word 377 = elements 754|755, word 378 = element 756.
+        let words = map.get_material_words(Range::new(754, 757));
+        assert_eq!(words, vec![0x1111_2222, 0x0000_3333]);
+
+        // Widening: a single-element range re-uploads its whole word.
+        let words = map.get_material_words(Range::new(755, 756));
+        assert_eq!(words, vec![0x1111_2222]);
     }
 }

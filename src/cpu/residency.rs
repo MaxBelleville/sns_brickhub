@@ -21,8 +21,24 @@ impl Default for ResidencyManager {
     fn default() -> Self {
         let mut budgets = HashMap::new();
 
+        // Each ring's LRU budget covers only its annulus (the disc between its
+        // radius and the next inner ring's), not the whole disc: a section's
+        // ring is its Chebyshev distance band, so the annulus is exactly the
+        // number of sections that can classify into that ring. Full-disc
+        // budgets let the caches overfill without bound (79507 one-layer
+        // sections for the outer ring alone), which grew the GPU buffers past
+        // VRAM during movement. Budgets are in cells; sections consume one
+        // cell per layer.
+        let mut inner_radius = 0i32;
         for ring in CLIPMAP_RINGS {
-            budgets.insert(ring.level, ring.max_cells);
+            let side = 2 * ring.radius_cells as i64 + 1;
+            let inner_side = 2 * inner_radius as i64 + 1;
+            let annulus_sections = (side * side - inner_side * inner_side) as usize;
+            budgets.insert(
+                ring.level,
+                annulus_sections * SECTION_CELL_LAYERS as usize,
+            );
+            inner_radius = inner_radius.max(ring.radius_cells);
         }
 
         Self {
@@ -77,13 +93,15 @@ impl ResidencyManager {
         }
     }
 
-    /// Ring budget measured in sections (cells divided by section height).
-    fn section_budget(&self, ring: u8) -> usize {
+    /// Ring budget measured in sections (cells divided by the section's layer
+    /// count). `cell_count` comes from the section being admitted, so stacked
+    /// sections consume proportionally more of the ring's cell budget.
+    fn section_budget(&self, ring: u8, cell_count: u8) -> usize {
         self.budgets
             .get(&ring)
             .copied()
             .unwrap_or(0)
-            .div_ceil(SECTION_CELL_LAYERS as usize)
+            .div_ceil(cell_count.max(1) as usize)
             .max(1)
     }
 
@@ -91,9 +109,10 @@ impl ResidencyManager {
         &mut self,
         id: SectionId,
         ring: u8,
+        cell_count: u8,
         frame: u64,
     ) -> SectionResidencyDecision {
-        let budget = self.section_budget(ring);
+        let budget = self.section_budget(ring, cell_count);
         let default = LruCache::new(NonZeroUsize::new(budget).unwrap());
         let lru = self.section_lru_per_ring.entry(ring).or_insert(default);
         if lru.len() >= budget {
@@ -217,10 +236,15 @@ pub struct Section {
 
 impl Section {
     pub fn new(id: SectionId) -> Self {
+        Self::with_layers(id, 0, SECTION_CELL_LAYERS)
+    }
+
+    /// A section with an explicit vertical extent (number of stacked cells).
+    pub fn with_layers(id: SectionId, y_base: i32, cell_count: u8) -> Self {
         Self {
             id,
-            y_base: 0,
-            cell_count: SECTION_CELL_LAYERS,
+            y_base,
+            cell_count: cell_count.max(1),
         }
     }
 
@@ -342,13 +366,30 @@ mod section_tests {
     use super::*;
 
     #[test]
+    fn stacked_sections_consume_more_ring_budget() {
+        let mut manager = ResidencyManager::default();
+        let ring = 0;
+        let single = manager.section_budget(ring, 1);
+        let stacked = manager.section_budget(ring, 4);
+        assert!(stacked <= single / 4 + 1);
+        for i in 0..stacked {
+            assert_eq!(
+                manager.admit_section(IVec2::new(i as i32, 0), ring, 4, i as u64),
+                SectionResidencyDecision::Admit
+            );
+        }
+        assert_eq!(manager._section_active_count(ring), stacked);
+    }
+
+    #[test]
     fn section_lru_is_independent_and_evicts_whole_sections() {
         let mut manager = ResidencyManager::default();
         let ring = 0;
-        let budget = manager.section_budget(ring);
+        let layers = SECTION_CELL_LAYERS;
+        let budget = manager.section_budget(ring, layers);
         for i in 0..budget {
             assert_eq!(
-                manager.admit_section(IVec2::new(i as i32, 0), ring, i as u64),
+                manager.admit_section(IVec2::new(i as i32, 0), ring, layers, i as u64),
                 SectionResidencyDecision::Admit
             );
         }
@@ -361,7 +402,7 @@ mod section_tests {
         assert_eq!(manager._section_active_count(ring), budget);
         // One more section evicts exactly one section, never a cell entry.
         assert!(matches!(
-            manager.admit_section(IVec2::new(9000, 0), ring, 1000),
+            manager.admit_section(IVec2::new(9000, 0), ring, layers, 1000),
             SectionResidencyDecision::EvictAndAdmit(_)
         ));
         assert_eq!(manager._section_active_count(ring), budget);

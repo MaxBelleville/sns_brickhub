@@ -1,9 +1,10 @@
 use super::{allocators, device};
-use sns_helper::prelude::{GpuCompletion, GpuDevice, GpuError,Range};
+use sns_helper::prelude::{GpuCompletion, GpuDevice, GpuError, Range};
 use std::collections::HashSet;
 
 use crate::{
     CellID, CellKey, CellStore,
+    consts::MATERIALS_PER_WORD,
     cpu::{CellUploadSnapshot, StorageType},
 };
 
@@ -39,6 +40,7 @@ pub(crate) struct ResolvedMigration {
     pub id: CellID,
     pub key: CellKey,
     pub bricks: BufferCopy,
+    /// Word offsets (two packed 16-bit references per u32 word).
     pub materials: BufferCopy,
     pub indices: BufferCopy,
     pub density: BufferCopy,
@@ -64,7 +66,6 @@ pub struct MigrationResolveError {
 #[derive(Debug)]
 pub(crate) struct MigrationError {
     pub error: GpuError,
-    /// A submitted copy reported an error, so its destination cannot be reused safely.
     pub destination_uncertain: bool,
 }
 
@@ -136,9 +137,12 @@ impl DeviceScheduler {
                         let slice = cell.map().get_brick(rng);
                         buffers.bricks().upload_range(gpu, dest, slice)
                     }
+                    // `dest` is a word index (two packed 16-bit references per
+                    // u32 word); `bind_snapshot_destinations` already converted
+                    // the element destination.
                     StorageType::Material => {
-                        let slice = cell.map().get_material(rng);
-                        buffers.materials().upload_range(gpu, dest, slice)
+                        let words = cell.map().get_material_words(Range::new(range.from, range.to));
+                        buffers.materials().upload_range(gpu, dest, &words)
                     }
                     StorageType::Indices => {
                         let slice = cell.map().get_indices(rng);
@@ -152,6 +156,20 @@ impl DeviceScheduler {
                 match result {
                     Ok(token) => completions.push((snapshot.key, token)),
                     Err(error) => {
+                        let storage = match range.storage {
+                            crate::cpu::StorageType::Brick => "brick",
+                            crate::cpu::StorageType::Material => "material",
+                            crate::cpu::StorageType::Indices => "indices",
+                            crate::cpu::StorageType::Density => "density",
+                        };
+                        tracing::warn!(
+                            ?error,
+                            storage,
+                            dest = range.destination,
+                            from = range.from,
+                            to = range.to,
+                            "delta upload failed",
+                        );
                         submission_error = Some(error);
                         break 'snapshots;
                     }
@@ -196,13 +214,14 @@ impl DeviceScheduler {
         Ok(())
     }
 
-    pub fn execute_migrations(
+    pub fn submit_migrations(
         &mut self,
         buffers: &device::Buffers,
         gpu: &dyn GpuDevice,
-    ) -> Result<(), MigrationError> {
+    ) -> Result<Vec<Box<dyn GpuCompletion>>, MigrationError> {
         let mut completions: Vec<Box<dyn GpuCompletion>> = Vec::new();
         let mut submission_error = None;
+        let mut any_submitted = false;
         for migration in &self.resolved_migrations {
             if submission_error.is_some() {
                 break;
@@ -215,11 +234,17 @@ impl DeviceScheduler {
                 migration.bricks.len,
             );
             match brick_copy {
-                Ok(token) => completions.push(token),
+                Ok(token) => {
+                    any_submitted = true;
+                    completions.push(token);
+                }
                 Err(error) => {
                     submission_error = Some(error);
                     break;
                 }
+            }
+            if submission_error.is_some() {
+                break;
             }
             let material_copy = buffers.materials().copy_from(
                 gpu,
@@ -229,11 +254,17 @@ impl DeviceScheduler {
                 migration.materials.len,
             );
             match material_copy {
-                Ok(token) => completions.push(token),
+                Ok(token) => {
+                    any_submitted = true;
+                    completions.push(token);
+                }
                 Err(error) => {
                     submission_error = Some(error);
                     break;
                 }
+            }
+            if submission_error.is_some() {
+                break;
             }
             let index_copy = buffers.indices().copy_from(
                 gpu,
@@ -243,11 +274,17 @@ impl DeviceScheduler {
                 migration.indices.len,
             );
             match index_copy {
-                Ok(token) => completions.push(token),
+                Ok(token) => {
+                    any_submitted = true;
+                    completions.push(token);
+                }
                 Err(error) => {
                     submission_error = Some(error);
                     break;
                 }
+            }
+            if submission_error.is_some() {
+                break;
             }
             let density_copy = buffers.density().copy_from(
                 gpu,
@@ -257,31 +294,25 @@ impl DeviceScheduler {
                 migration.density.len,
             );
             match density_copy {
-                Ok(token) => completions.push(token),
+                Ok(token) => {
+                    any_submitted = true;
+                    completions.push(token);
+                }
                 Err(error) => {
                     submission_error = Some(error);
                     break;
                 }
             }
         }
-        let completion_error = wait_all(completions).err();
-        let result = match (submission_error, completion_error) {
-            (Some(error), Some(_)) => Err(MigrationError {
+        if let Some(error) = submission_error {
+            self.resolved_migrations.clear();
+            return Err(MigrationError {
                 error,
-                destination_uncertain: true,
-            }),
-            (Some(error), None) => Err(MigrationError {
-                error,
-                destination_uncertain: false,
-            }),
-            (None, Some(error)) => Err(MigrationError {
-                error,
-                destination_uncertain: true,
-            }),
-            (None, None) => Ok(()),
-        };
+                destination_uncertain: any_submitted,
+            });
+        }
         self.resolved_migrations.clear();
-        result
+        Ok(completions)
     }
 }
 
@@ -295,16 +326,6 @@ impl GpuMigrationTask {
                 buffer: MigrationBuffer::Bricks,
                 old_count: brick_count,
                 new_count: self.new_alloc.get_brick_count(),
-            });
-        }
-        let material_count = self.old_alloc.get_material_count();
-        if self.new_alloc.get_material_count() != material_count {
-            return Err(MigrationResolveError {
-                id: self.id,
-                key: self.key,
-                buffer: MigrationBuffer::Materials,
-                old_count: material_count,
-                new_count: self.new_alloc.get_material_count(),
             });
         }
         let index_count = self.old_alloc.get_index_count();
@@ -335,10 +356,12 @@ impl GpuMigrationTask {
                 dst_offset: self.new_alloc.get_brick_base(),
                 len: self.old_alloc.get_brick_count(),
             },
+            // Material reservations hold whole cells of 16-bit elements, so
+            // the word conversion is an exact halving.
             materials: BufferCopy {
-                src_offset: self.old_alloc.get_material_base(),
-                dst_offset: self.new_alloc.get_material_base(),
-                len: self.old_alloc.get_material_count(),
+                src_offset: self.old_alloc.get_material_base() / MATERIALS_PER_WORD,
+                dst_offset: self.new_alloc.get_material_base() / MATERIALS_PER_WORD,
+                len: self.old_alloc.get_material_count() / MATERIALS_PER_WORD,
             },
             indices: BufferCopy {
                 src_offset: self.old_alloc.get_index_base(),
@@ -351,20 +374,5 @@ impl GpuMigrationTask {
                 len: self.old_alloc.get_density_count(),
             },
         })
-    }
-}
-
-fn wait_all(completions: Vec<Box<dyn GpuCompletion>>) -> Result<(), GpuError> {
-    let mut first_error = None;
-    for completion in completions {
-        if let Err(error) = completion.wait() {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
-        }
-    }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(()),
     }
 }

@@ -1,6 +1,6 @@
 use crate::consts::{
     COLOR_MASK, KIND_BITS, KIND_MASK, MAX_COLOR_INDEX, MAX_PROPERTY_INDEX, MaterialID,
-    PROPERTY_BITS, PROPERTY_MASK, VOXELS_PER_BRICK,
+    PROPERTY_BITS, PROPERTY_MASK, VOXEL_MESH_FLAG_MASK, VOXELS_PER_BRICK,
 };
 
 #[derive(Default)]
@@ -13,7 +13,11 @@ impl MaterialAllocator {
     pub fn new(capacity: usize) -> Self {
         Self {
             material_bucket: vec![0; capacity],
-            next_bucket_index: 0,
+            // Block 0 is reserved: a `VoxelKind` start index of 0 encodes to
+            // `RawIndex(0)`, which is indistinguishable from `UNSET_RAW_INDEX`,
+            // so a brick holding base 0 would look un-allocated forever (each
+            // subsequent insert would re-allocate and move its start index).
+            next_bucket_index: VOXELS_PER_BRICK,
         }
     }
 
@@ -44,6 +48,11 @@ impl MaterialAllocator {
 
     pub fn slice_bucket(&self, base: usize, count: usize) -> &[MaterialID] {
         &self.material_bucket[base..base + count]
+    }
+
+    /// Total number of 16-bit material slots in the bucket.
+    pub fn len(&self) -> usize {
+        self.material_bucket.len()
     }
 }
 
@@ -106,6 +115,20 @@ pub fn encode_material(
 /// Convenience constructor for material kinds that carry no per-kind properties.
 pub fn solid_material(color: u16) -> Result<MaterialID, PackedMaterialError> {
     encode_material(MaterialKind::Lambertian, 0, color)
+}
+
+/// Whether the per-voxel mesh flag forces this voxel onto the cubic mesher.
+pub fn voxel_mesh_flag(material: MaterialID) -> bool {
+    material & VOXEL_MESH_FLAG_MASK != 0
+}
+
+/// Sets or clears the per-voxel mesh flag without touching the palette fields.
+pub fn with_voxel_mesh_flag(material: MaterialID, enabled: bool) -> MaterialID {
+    if enabled {
+        material | VOXEL_MESH_FLAG_MASK
+    } else {
+        material & !VOXEL_MESH_FLAG_MASK
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

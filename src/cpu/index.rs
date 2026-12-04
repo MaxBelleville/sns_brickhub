@@ -1,17 +1,11 @@
 use crate::consts::{
-    BRICK_INDEX_ENCODING_BIAS, BRICKMAP_SIZE, BRICKS_PER_BRICKMAP, EMPTY_BRICK_INDEX,
-    FILL_CLASS_WORDS_PER_CELL, INDEX_WORDS_PER_CELL,
+    BRICK_FLAG_MASK, BRICK_INDEX_ENCODING_BIAS, BRICKMAP_SIZE, BRICKS_PER_BRICKMAP,
+    EMPTY_BRICK_INDEX, FILL_CLASS_WORDS_PER_CELL, INDEX_WORDS_PER_CELL,
 };
 use bevy_math::*;
 use bytemuck::{self, Pod, Zeroable};
 use std::marker::PhantomData;
 
-/// Cell-local index buffer: the brick lookup grid (`0..BRICKS_PER_BRICKMAP`, indexed in
-/// *flipped* brick coordinates), the per-brick 2-bit fill classification
-/// (`BRICKS_PER_BRICKMAP..` that + `FILL_CLASS_WORDS_PER_CELL`), then one
-/// general-purpose per-brick flag bit, all indexed in *raw* brick coordinates.
-/// The renderer assigns meaning to the classification and flag; the storage
-/// library only preserves the bits.
 #[repr(C)]
 pub struct IndexGrid {
     indices: [u32; INDEX_WORDS_PER_CELL],
@@ -50,7 +44,7 @@ impl IndexGrid {
     pub fn clear(&mut self, coord: UVec3) {
         self.indices[Self::index(coord)] = EMPTY_BRICK_INDEX;
     }
-    /// Overwrites the 2-bit fill classification of the brick at raw `coord`.
+
     pub fn set_fill_class(&mut self, coord: UVec3, class: u32) {
         debug_assert!(class < 4);
         let word = Self::fill_class_index(coord);
@@ -61,28 +55,33 @@ impl IndexGrid {
     fn flag_index(coord: UVec3) -> usize {
         BRICKS_PER_BRICKMAP + FILL_CLASS_WORDS_PER_CELL + Self::index(coord) / 32
     }
-    /// Sets the general-purpose flag bit of the brick at raw `coord`.
-    pub fn set_brick_flag(&mut self, coord: UVec3, set: bool) {
-        let word = Self::flag_index(coord);
-        let bit = 1u32 << (Self::index(coord) % 32);
-        self.indices[word] = if set {
-            self.indices[word] | bit
-        } else {
-            self.indices[word] & !bit
-        };
-    }
-    /// General-purpose flag bit of the brick at raw `coord`.
-    pub fn brick_flag(&self, coord: UVec3) -> bool {
+
+    pub fn brick_flags(&self, coord: UVec3) -> u32 {
         let word = self.indices[Self::flag_index(coord)];
-        word & (1u32 << (Self::index(coord) % 32)) != 0
+        (word >> (Self::index(coord) % 32)) & BRICK_FLAG_MASK
+    }
+
+    pub fn set_brick_flags(&mut self, coord: UVec3, flags: u32) {
+        let word = Self::flag_index(coord);
+        let shift = Self::index(coord) % 32;
+        self.indices[word] = (self.indices[word] & !(BRICK_FLAG_MASK << shift))
+            | ((flags & BRICK_FLAG_MASK) << shift);
     }
 
     pub fn slice_range(&self, from: usize, to: usize) -> &[u32] {
         &self.indices[from..to]
     }
+
+    pub(crate) fn words(&self) -> &[u32] {
+        &self.indices
+    }
+
+    pub(crate) fn fill_from_words(&mut self, words: &[u32]) {
+        assert_eq!(words.len(), INDEX_WORDS_PER_CELL);
+        self.indices.copy_from_slice(words);
+    }
 }
 
-// 1. The "Raw" data type that bytemuck can easily handle
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct RawIndex(pub u32);
@@ -98,7 +97,6 @@ impl RawIndex {
     }
 }
 
-// 2. The Marker Trait
 pub trait IndexKind: Copy + 'static {
     const FLAG: u32;
 }
@@ -115,7 +113,6 @@ impl IndexKind for LodKind {
     const FLAG: u32 = 0x8000_0000;
 }
 
-// 3. The Typed Wrapper (No PhantomData in the Pod struct!)
 #[repr(transparent)]
 pub struct StartIndex<K: IndexKind> {
     pub raw: RawIndex,

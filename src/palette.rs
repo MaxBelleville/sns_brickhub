@@ -6,7 +6,7 @@ use bevy_math::prelude::*;
 
 const HEADER_WORDS: usize = 4;
 /// 8-bit color index space.
-const MAX_COLORS: usize = 256;
+const MAX_COLORS: usize = 1 << crate::consts::COLOR_BITS;
 /// 6-bit property index space.
 const MAX_PROPERTIES: usize = 64;
 

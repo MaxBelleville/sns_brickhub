@@ -13,7 +13,6 @@ pub enum CellGridError {
     WordValueOutOfRange,
 }
 
-/// Axis-aligned bounds of the dense cell-coordinate lookup grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellGridBounds {
     origin: IVec3,
@@ -22,7 +21,6 @@ pub struct CellGridBounds {
 }
 
 impl CellGridBounds {
-    /// Computes the smallest dense grid that covers every allocation's cell coordinate.
     pub fn new(allocations: &[(CellID, CellAllocation)]) -> Result<Self, CellGridError> {
         let Some((first, _)) = allocations.first() else {
             return Ok(Self {
@@ -66,7 +64,6 @@ impl CellGridBounds {
         self.grid_entries
     }
 
-    /// Pure x-fastest mapping from a cell coordinate inside the bounds to a grid index.
     pub fn grid_index(&self, id: CellID) -> Result<usize, CellGridError> {
         let local = [
             cell_local(self.origin.x, id.x)?,
@@ -117,7 +114,6 @@ fn grid_entry_count(dimensions: [usize; 3]) -> Result<usize, CellGridError> {
         .ok_or(CellGridError::GridTooLarge)
 }
 
-/// One resident cell's ranges in the shared GPU buffers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CellDescriptor {
     pub brick_base: u32,
@@ -146,12 +142,12 @@ impl CellDescriptor {
         for (offset, coord) in [id.x, id.y, id.z].into_iter().enumerate() {
             words[CELL_DESCRIPTOR_ID_WORD + offset] = coord as u32;
         }
-        words[CELL_DESCRIPTOR_BRICK_BASE_WORD] = self.brick_base;
-        words[CELL_DESCRIPTOR_MATERIAL_BASE_WORD] = self.material_base;
-        words[CELL_DESCRIPTOR_INDEX_BASE_WORD] = self.index_base;
-        words[CELL_DESCRIPTOR_BRICK_COUNT_WORD] = self.brick_count;
-        words[CELL_DESCRIPTOR_DENSITY_BASE_WORD] = self.density_base;
-        words[CELL_DESCRIPTOR_DENSITY_COUNT_WORD] = self.density_count;
+        words[CELL_DIMENSIONS_WORD] = self.brick_base;
+        words[CELL_MATERIAL_WORD] = self.material_base;
+        words[CELL_INDEX_WORD] = self.index_base;
+        words[CELL_OFFSET_WORD] = self.brick_count;
+        words[CELL_DENSITY_HEADER_WORD] = self.density_base;
+        words[CELL_DENSITY_WORD] = self.density_count;
         words
     }
 }
@@ -160,7 +156,6 @@ fn word_value(value: usize) -> Result<u32, CellGridError> {
     u32::try_from(value).map_err(|_| CellGridError::WordValueOutOfRange)
 }
 
-/// An assembled cell-grid table: bounds, the dense lookup grid, and cell descriptors.
 pub struct CellGridTable {
     bounds: CellGridBounds,
     grid: Vec<u32>,
@@ -198,8 +193,6 @@ impl CellGridTable {
         self.descriptors.len()
     }
 
-    /// Registers a cell at `id` with `descriptor`, growing the descriptor table.
-    /// The grid entry is overwritten if the coordinate was already occupied.
     pub fn insert_cell(
         &mut self,
         id: CellID,
@@ -217,9 +210,8 @@ impl CellGridTable {
         Ok(())
     }
 
-    /// Flat word buffer ready for platform-specific upload.
     pub fn to_words(&self) -> Result<Vec<u32>, CellGridError> {
-        let descriptor_offset = CELL_GRID_HEADER_WORDS
+        let descriptor_offset = CELL_DENSITY_HEADER_WORD
             .checked_add(self.bounds.grid_entries())
             .ok_or(CellGridError::OffsetOverflow)?;
         let total_words = descriptor_offset
@@ -234,25 +226,18 @@ impl CellGridTable {
         let mut words = vec![0u32; total_words];
         let count = word_value(self.descriptors.len())?;
         words[CELL_GRID_COUNT_WORD] = count;
-        for (offset, coord) in [
-            self.bounds.origin.x,
-            self.bounds.origin.y,
-            self.bounds.origin.z,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            words[CELL_GRID_ORIGIN_WORD + offset] = coord as u32;
+        for (offset, coord) in self.bounds.origin.to_array().into_iter().enumerate() {
+            words[CELL_ORIGIN_WORD + offset] = coord as u32;
         }
         for (offset, dimension) in self.bounds.dimensions().into_iter().enumerate() {
-            words[CELL_GRID_DIMENSIONS_WORD + offset] =
+            words[CELL_DIMENSIONS_WORD + offset] =
                 word_value(dimension).map_err(|_| CellGridError::InvalidBounds)?;
         }
-        words[CELL_GRID_DESCRIPTOR_OFFSET_WORD] =
+        words[CELL_OFFSET_WORD] =
             u32::try_from(descriptor_offset).map_err(|_| CellGridError::OffsetOverflow)?;
 
         for (index, entry) in self.grid.iter().enumerate() {
-            words[CELL_GRID_HEADER_WORDS + index] = *entry;
+            words[CELL_DENSITY_HEADER_WORD + index] = *entry;
         }
         for (descriptor_index, (id, descriptor)) in self.descriptors.iter().enumerate() {
             let base = descriptor_offset + descriptor_index * CELL_DESCRIPTOR_WORDS;
@@ -262,7 +247,6 @@ impl CellGridTable {
         Ok(words)
     }
 
-    /// Little-endian bytes ready for a storage buffer upload.
     pub fn to_le_bytes(&self) -> Result<Vec<u8>, CellGridError> {
         let words = self.to_words()?;
         let mut bytes = Vec::with_capacity(words.len() * 4);
@@ -273,9 +257,19 @@ impl CellGridTable {
     }
 }
 
-/// Serializes resident cell allocations into the platform-agnostic cell-grid table.
 pub fn serialize_cell_allocations(
     allocations: &[(CellID, CellAllocation)],
 ) -> Result<Vec<u8>, CellGridError> {
     CellGridTable::from_allocations(allocations).and_then(|table| table.to_le_bytes())
+}
+
+pub fn serialize_cell_allocation(
+    id: CellID,
+    allocation: &CellAllocation,
+) -> Result<Vec<u8>, CellGridError> {
+    let words = CellDescriptor::from_allocation(allocation)?.descriptor_words(id);
+    Ok(words
+        .into_iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect())
 }

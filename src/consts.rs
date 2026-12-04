@@ -1,5 +1,5 @@
 use bevy_math::prelude::{IVec3, UVec3};
-pub const CELL_GRID_HEADER_WORDS: usize = 8;
+pub const CELL_DENSITY_HEADER_WORD: usize = 8;
 pub const CELL_GRID_MAX_ENTRIES: usize = 1_000_000;
 pub const CELL_DESCRIPTOR_WORDS: usize = 10;
 
@@ -7,25 +7,26 @@ pub const CELL_DESCRIPTOR_WORDS: usize = 10;
 pub const CELL_GRID_COUNT_WORD: usize = 0;
 /// Words 1..4 hold the cell-grid origin. Encoded with `as u32`; consumers bitcast back
 /// to signed coordinates.
-pub const CELL_GRID_ORIGIN_WORD: usize = 1;
+pub const CELL_ORIGIN_WORD: usize = 1;
 /// Words 4..7 hold the per-axis grid dimensions.
-pub const CELL_GRID_DIMENSIONS_WORD: usize = 4;
+pub const CELL_DIMENSIONS_WORD: usize = 4;
 /// Word 7 holds the word offset of the first cell descriptor.
-pub const CELL_GRID_DESCRIPTOR_OFFSET_WORD: usize = 7;
+pub const CELL_OFFSET_WORD: usize = 7;
 
-// Descriptor word offsets.
+// Descriptor word offsets (mirroring the simplified shader names in consts.wesl).
 pub const CELL_DESCRIPTOR_ID_WORD: usize = 0;
-pub const CELL_DESCRIPTOR_BRICK_BASE_WORD: usize = 4;
-pub const CELL_DESCRIPTOR_MATERIAL_BASE_WORD: usize = 5;
-pub const CELL_DESCRIPTOR_INDEX_BASE_WORD: usize = 6;
-pub const CELL_DESCRIPTOR_BRICK_COUNT_WORD: usize = 7;
-pub const CELL_DESCRIPTOR_DENSITY_BASE_WORD: usize = 8;
+pub const CELL_MATERIAL_WORD: usize = 5;
+pub const CELL_INDEX_WORD: usize = 6;
 /// Word count of the cell's corner density field; `0` means the cell has no density data.
-pub const CELL_DESCRIPTOR_DENSITY_COUNT_WORD: usize = 9;
+pub const CELL_DENSITY_WORD: usize = 9;
 
 pub const BRICK_SIZE: usize = 8;
 pub const VOXELS_PER_BRICK: usize = BRICK_SIZE * BRICK_SIZE * BRICK_SIZE; // 512
 pub const MATERIAL_BUCKET_SIZE: usize = VOXELS_PER_BRICK;
+/// Packed 16-bit material references carried per u32 word in the GPU
+/// materials buffer. Element (voxel) offsets convert to word offsets by
+/// shifting right by 1.
+pub const MATERIALS_PER_WORD: usize = 2;
 
 pub const BRICKMAP_SIZE: usize = 8; // bricks per axis
 pub const BRICKS_PER_BRICKMAP: usize = BRICKMAP_SIZE * BRICKMAP_SIZE * BRICKMAP_SIZE;
@@ -40,7 +41,13 @@ pub const DENSITY_UNSET: f32 = 1.0;
 pub const DENSITY_CORNERS_PER_AXIS: usize = CELL_SIZE + 1;
 pub const DENSITY_CORNERS_PER_CELL: usize =
     DENSITY_CORNERS_PER_AXIS * DENSITY_CORNERS_PER_AXIS * DENSITY_CORNERS_PER_AXIS;
-pub const DENSITY_WORDS_PER_CELL: usize = DENSITY_CORNERS_PER_CELL.div_ceil(2);
+/// Four 8-bit corners pack into one u32 word (down from two fp16 corners).
+pub const DENSITY_CORNERS_PER_WORD: usize = 4;
+/// Signed fixed-point range: code 128 is zero, code 0/255 saturate at ±scale.
+/// Mirrored by `DENSITY_QUANT_SCALE` in consts.wesl (parity-checked below).
+pub const DENSITY_QUANT_SCALE: f32 = 8.0;
+pub const DENSITY_WORDS_PER_CELL: usize =
+    DENSITY_CORNERS_PER_CELL.div_ceil(DENSITY_CORNERS_PER_WORD);
 
 /// Per-brick 2-bit fill classification packed into the tail of the cell's index
 /// buffer: 16 bricks per u32 word. Classification coordinates use raw
@@ -49,7 +56,19 @@ pub const FILL_CLASS_BITS_PER_BRICK: usize = 2;
 pub const BRICKS_PER_FILL_CLASS_WORD: usize = 32 / FILL_CLASS_BITS_PER_BRICK;
 pub const FILL_CLASS_WORDS_PER_CELL: usize = BRICKS_PER_BRICKMAP / BRICKS_PER_FILL_CLASS_WORD;
 
-/// One general-purpose flag bit per brick, after the fill classifications.
+/// Generic per-brick flag field width, in bits, kept by the storage library for
+/// consumer-side policies. The library stores flag values opaquely; the renderer
+/// interprets them (e.g. which surface reconstruction a set flag selects). Growing
+/// the width requires growing `BRICK_FLAG_WORDS_PER_CELL` and `INDEX_WORDS_PER_CELL`.
+pub const BRICK_FLAG_BITS_PER_BRICK: usize = 1;
+/// Bit mask of valid generic per-brick flag values.
+pub const BRICK_FLAG_MASK: u32 = if BRICK_FLAG_BITS_PER_BRICK >= 32 {
+    u32::MAX
+} else {
+    (1u32 << BRICK_FLAG_BITS_PER_BRICK) - 1
+};
+
+/// Words of the generic per-brick flag field, after the fill classifications.
 pub const BRICK_FLAG_WORDS_PER_CELL: usize = BRICKS_PER_BRICKMAP / 32;
 /// Total words of the cell-local index buffer: brick lookup grid, fill classes,
 /// brick flags.
@@ -58,11 +77,17 @@ pub const INDEX_WORDS_PER_CELL: usize =
 
 pub const KIND_BITS: u16 = 2;
 pub const PROPERTY_BITS: u16 = 6;
-pub const COLOR_BITS: u16 = 8;
+/// One palette bit is reserved for the per-voxel mesh selection flag.
+pub const COLOR_BITS: u16 = 7;
+
+/// Bit 15 of a packed material reference: force this voxel onto the cubic
+/// (blocky) mesher even when its brick is flagged for surface reconstruction.
+pub const VOXEL_MESH_FLAG_BIT: u16 = 15;
+pub const VOXEL_MESH_FLAG_MASK: u16 = 1 << VOXEL_MESH_FLAG_BIT;
 
 pub const KIND_MASK: u16 = (1 << KIND_BITS) - 1;
 pub const PROPERTY_MASK: u16 = ((1 << (KIND_BITS + PROPERTY_BITS)) - 1) & !KIND_MASK;
-pub const COLOR_MASK: u16 = u16::MAX & !KIND_MASK & !PROPERTY_MASK;
+pub const COLOR_MASK: u16 = u16::MAX & !KIND_MASK & !PROPERTY_MASK & !VOXEL_MESH_FLAG_MASK;
 
 pub const MAX_PROPERTY_INDEX: u16 = (1 << PROPERTY_BITS) - 1;
 pub const MAX_COLOR_INDEX: u16 = (1 << COLOR_BITS) - 1;

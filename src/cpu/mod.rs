@@ -67,6 +67,15 @@ impl CellDeltaRange {
             None
         }
     }
+
+    /// Non-destructive view of the pending range, for diagnostics/tests.
+    pub(crate) fn peek(&self) -> Option<(usize, usize)> {
+        (self.state == DeltaState::Active).then(|| (self.range.start(), self.range.end()))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 #[derive(Default)]
@@ -88,6 +97,22 @@ impl CellDelta {
 
     pub(crate) fn take(&mut self, storage: StorageType) -> Option<(usize, usize)> {
         self.range_mut(storage).take()
+    }
+
+    pub(crate) fn peek(&self, storage: StorageType) -> Option<(usize, usize)> {
+        match storage {
+            StorageType::Brick => self.dirty_brick.peek(),
+            StorageType::Material => self.dirty_material.peek(),
+            StorageType::Indices => self.dirty_indices.peek(),
+            StorageType::Density => self.dirty_density.peek(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.dirty_brick.clear();
+        self.dirty_material.clear();
+        self.dirty_indices.clear();
+        self.dirty_density.clear();
     }
 
     fn range_mut(&mut self, storage: StorageType) -> &mut CellDeltaRange {
@@ -191,9 +216,11 @@ impl CellStore {
         &mut self,
         section: SectionId,
         ring: u8,
+        cell_count: u8,
         frame: u64,
     ) -> SectionResidencyDecision {
-        self.residency.admit_section(section, ring, frame)
+        self.residency
+            .admit_section(section, ring, cell_count, frame)
     }
 
     pub(crate) fn restore_section_admission(
@@ -299,6 +326,14 @@ impl CellStore {
 
     pub(crate) fn generation_is_current(&self, token: &GenerationToken) -> bool {
         self.generation_epochs.get(&token.id()) == Some(&token.epoch())
+    }
+
+    /// True while a generation job for this cell is still in flight. Callers
+    /// planning new work must check this before starting another job for the
+    /// same cell: `begin_generation_unchecked` supersedes (and therefore makes
+    /// stale) any older token.
+    pub(crate) fn has_pending_generation(&self, id: CellID) -> bool {
+        self.generation_epochs.contains_key(&id)
     }
 
     pub(crate) fn finish_generation(&mut self, id: CellID) {

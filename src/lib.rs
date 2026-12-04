@@ -1,37 +1,48 @@
 mod brick;
 mod cell;
+pub mod cache;
 mod consts;
 mod cpu;
 mod gpu;
 mod palette;
+pub mod edit;
+pub mod sources;
 
 use bevy_math::Vec3;
 use cpu::CellStore;
+use cpu::density::{DensityClassifyOptions, DensityField};
 use cpu::residency::{SECTION_CELL_LAYERS, Section, SectionId, section_of_cell};
 use gpu::GpuStore;
 use palette::{InvalidMaterialReference, MaterialPalette};
 use std::collections::HashSet;
 
 use cell::{
-    BrickHubCell, CellHandle, CellKey, GeneratedCell, GeneratedCellResult, GeneratedCellStatus,
-    GenerationToken,
+    BrickHubCell, CellAccessError, CellHandle, CellKey, GeneratedCell, GeneratedCellResult,
+    GeneratedCellStatus, GenerationToken,
 };
 
 use sns_helper::prelude::{GpuCompletion, GpuDevice, GpuError};
 
 use consts::{CellID, MaterialID};
+use edit::{Edit, EditReport};
 use gpu::allocators::CellAllocation;
 use gpu::device::GpuBufferHandles;
 
 pub mod prelude {
-    pub use crate::{BrickHub, SectionGeneration};
+    pub use crate::{BrickHub, BrickHubError, BrickhubError, Error, SectionGeneration};
     pub use crate::cell::{
-        BrickHubCell, CellAccessError, CellBuildError, CellHandle, CellKey, GeneratedCell,
-        GeneratedCellResult, GeneratedCellStatus, GenerationToken,
+        BrickHubCell, CellAccessError, CellBuildError, CellDirtyRanges, CellHandle, CellKey,
+        CellSnapshot,
+        GeneratedCell, GeneratedCellResult, GeneratedCellStatus, GenerationToken,
     };
     pub use crate::consts::*;
-    pub use crate::cpu::density::DensityField;
+    pub use crate::cpu::density::{DensityClassifyOptions, DensityField};
     pub use crate::cpu::index::LodKind;
+    pub use crate::edit::{DensityEdit, Edit, EditReport, VoxelBoxEdit, WorldEdit};
+    pub use crate::sources::{
+        CellHeightfield, ComposeOp, DensityComposer, DensitySource, Heightfield, NoiseCaves,
+        box_sdf, noise_fbm, sphere,
+    };
     // Clipmap ring schedule: the shared source of truth for residency budgets,
     // camera-driven LOD ladders, and transition-side derivation.
     pub use crate::cpu::residency::{
@@ -39,14 +50,19 @@ pub mod prelude {
         SectionId, SectionID, SectionResidencyDecision, CLIPMAP_RINGS, SECTION_CELL_LAYERS,
     };
 
-    pub use crate::cpu::map::{BrickMap, brick_index_to_voxel, voxel_in_brick};
+    pub use crate::cpu::map::{
+        BrickMap, FillMode, brick_index_to_voxel, clamp_to_cell, oob_cell, past_cell_roof,
+        voxel_in_brick,
+    };
     pub use crate::cpu::material::{
         MaterialKind, color_index, encode_material, material_kind, property_index, solid_material,
+        voxel_mesh_flag, with_voxel_mesh_flag,
     };
     pub use crate::gpu::allocators::CellAllocation;
-    pub use crate::gpu::device::GpuBufferHandles;
+    pub use crate::gpu::device::{BufferGrowthSnapshot, GpuBufferHandles, buffer_growth_snapshot};
     pub use crate::gpu::grid::{
-        CellDescriptor, CellGridBounds, CellGridError, CellGridTable, serialize_cell_allocations,
+        CellDescriptor, CellGridBounds, CellGridError, CellGridTable, serialize_cell_allocation,
+        serialize_cell_allocations,
     };
     pub use crate::gpu::scheduler::{MigrationBuffer, MigrationResolveError};
     pub use crate::palette::{
@@ -60,10 +76,13 @@ pub enum BrickHubError {
     Gpu(GpuError),
     Allocation(gpu::allocators::AllocationError),
     MigrationResolve(gpu::scheduler::MigrationResolveError),
+    CellGrid(gpu::grid::CellGridError),
     CellPoisoned(CellID),
     MissingAllocation(CellID),
     MissingCell(CellID),
     CellEvicting(CellID),
+    CellAccess(CellAccessError),
+    InvalidMaterial { material: MaterialID, reason: String },
 }
 
 struct CompactionFailure {
@@ -85,6 +104,26 @@ impl From<GpuError> for BrickHubError {
         Self::Gpu(error)
     }
 }
+impl From<gpu::allocators::AllocationError> for BrickHubError {
+    fn from(error: gpu::allocators::AllocationError) -> Self {
+        Self::Allocation(error)
+    }
+}
+impl From<gpu::scheduler::MigrationResolveError> for BrickHubError {
+    fn from(error: gpu::scheduler::MigrationResolveError) -> Self {
+        Self::MigrationResolve(error)
+    }
+}
+impl From<gpu::grid::CellGridError> for BrickHubError {
+    fn from(error: gpu::grid::CellGridError) -> Self {
+        Self::CellGrid(error)
+    }
+}
+impl From<CellAccessError> for BrickHubError {
+    fn from(error: CellAccessError) -> Self {
+        Self::CellAccess(error)
+    }
+}
 
 /// Bundle of generation tokens for every cell in a vertical section. With
 /// `SECTION_CELL_LAYERS = 1` it holds a single token; the type is already shaped
@@ -101,12 +140,19 @@ impl SectionGeneration {
     }
 }
 
+pub type Error = BrickHubError;
+pub type BrickhubError = BrickHubError;
+
 #[derive(Default)]
 pub struct BrickHub {
     cpu: CellStore,
     gpu: GpuStore,
     palette: MaterialPalette,
     allocations_dirty: bool,
+    /// Sections whose cells never need a GPU density range (e.g. coarse
+    /// heightmap sections driven by compact CPU heights). Populated by the
+    /// renderer; checked on each admission.
+    no_density_sections: HashSet<SectionId>,
 }
 
 impl BrickHub {
@@ -114,9 +160,51 @@ impl BrickHub {
         Self::default()
     }
 
+    /// When false, no GPU density range is admitted for newly uploaded cells
+    /// and the density buffer is kept at a one-word placeholder. Use this for
+    /// consumers that never sample density (e.g. blocky voxel meshing with
+    /// compact CPU heightmap heights). The CPU-side density field is unchanged
+    /// and still round-trips through the disk cache.
+    pub fn set_gpu_density_enabled(&mut self, enabled: bool) {
+        self.gpu.set_density_enabled(enabled);
+        self.allocations_dirty = true;
+    }
+
+    /// Pre-grows the GPU allocation ranges so up to `cells` cells (of which
+    /// `density_cells` bear a density range) can be admitted without extending
+    /// capacity. Capacity extensions are what make `flush` synchronously grow
+    /// (and copy, and wait on) the GPU buffers — hundreds of ms once the
+    /// buffers are large — so reserving the known worst case (the populated
+    /// clipmap) up front keeps steady-state play free of growth stalls. The
+    /// buffers themselves reach the reserved size on the next `flush`; call
+    /// this before the first admissions so that growth is a single allocation
+    /// instead of a copy ladder.
+    pub fn reserve_gpu_capacity(&mut self, cells: usize, density_cells: usize) {
+        self.gpu.reserve_cells(cells, density_cells);
+    }
+
+    /// Marks sections whose cells do not need a GPU density allocation. Cells
+    /// admitted afterwards skip that range; already-admitted cells keep theirs
+    /// until evicted/re-admitted. Passing an empty set re-enables density for
+    /// every section.
+    pub fn set_no_density_sections(&mut self, sections: HashSet<SectionId>) {
+        self.no_density_sections = sections;
+    }
+
+    fn density_enabled_for(&self, id: CellID) -> bool {
+        self.gpu.density_enabled() && !self.no_density_sections.contains(&section_of_cell(id))
+    }
+
     /// Whether any CPU cells have pending delta uploads.
     pub fn has_pending_uploads(&self) -> bool {
         self.cpu.has_pending_uploads()
+    }
+
+    /// True while a generation job for `id` is in flight. Recenter/rotation
+    /// fill must skip such cells: starting a second job supersedes the first
+    /// token and throws away its result (`GeneratedCellStatus::Stale`).
+    pub fn has_pending_generation(&self, id: CellID) -> bool {
+        self.cpu.has_pending_generation(id)
     }
 
     /// Whether residency or GPU cell allocation ranges changed since last cleared.
@@ -160,6 +248,15 @@ impl BrickHub {
             .collect())
     }
 
+    /// Fast path: returns `true` if any used material reference is invalid.
+    pub fn has_invalid_materials(&self) -> Result<bool, BrickHubError> {
+        Ok(self
+            .cpu
+            .used_material_ids()?
+            .into_iter()
+            .any(|material| self.palette.validate_material(material).is_err()))
+    }
+
     pub fn get_or_admit_cell(
         &mut self,
         id: CellID,
@@ -173,7 +270,7 @@ impl BrickHub {
                 cpu::residency::ResidencyDecision::Admit => {
                     self.cpu.finish_generation(id);
                     self.cpu.insert_cell(id, BrickHubCell::default());
-                    self.gpu.admit_cell(id, ring);
+                    let density = self.density_enabled_for(id); self.gpu.admit_cell(id, ring, density);
                     self.allocations_dirty = true;
                 }
 
@@ -184,7 +281,7 @@ impl BrickHub {
                     }
                     self.cpu.finish_generation(id);
                     self.cpu.insert_cell(id, BrickHubCell::default());
-                    self.gpu.admit_cell(id, ring);
+                    let density = self.density_enabled_for(id); self.gpu.admit_cell(id, ring, density);
                     self.allocations_dirty = true;
                 }
 
@@ -295,7 +392,7 @@ impl BrickHub {
                 }
             }
             self.cpu.insert_cell(id, cell);
-            self.gpu.admit_cell(id, ring);
+            let density = self.density_enabled_for(id); self.gpu.admit_cell(id, ring, density);
             self.allocations_dirty = true;
             results.push(GeneratedCellResult { id, status });
         }
@@ -330,7 +427,7 @@ impl BrickHub {
     pub fn commit_generated_sections(
         &mut self,
         generated: impl IntoIterator<Item = GeneratedCell>,
-        view_section: SectionId,
+        _view_section: SectionId,
         frame: u64,
     ) -> Vec<GeneratedCellResult> {
         let mut results = Vec::new();
@@ -352,7 +449,10 @@ impl BrickHub {
             }
             self.cpu.finish_generation(id);
 
-            let Some(ring) = self.cpu.classify_section(section.id, view_section) else {
+            // Use the ring pre-computed by the generation worker instead of
+            // re-classifying under the mutex. `None` means the section was
+            // outside residency when generation started.
+            let Some(ring) = generated.ring() else {
                 results.push(GeneratedCellResult {
                     id,
                     status: GeneratedCellStatus::OutsideResidency,
@@ -374,7 +474,10 @@ impl BrickHub {
                 continue;
             }
 
-            let status = match self.cpu.admit_section(section.id, ring, frame) {
+            let status = match self
+                .cpu
+                .admit_section(section.id, ring, section.cell_count, frame)
+            {
                 cpu::residency::SectionResidencyDecision::Admit => GeneratedCellStatus::Committed,
                 cpu::residency::SectionResidencyDecision::EvictAndAdmit(evicted_id) => {
                     let evicted = Section {
@@ -412,7 +515,7 @@ impl BrickHub {
                 }
             }
             self.cpu.insert_cell(id, cell);
-            self.gpu.admit_cell(id, ring);
+            let density = self.density_enabled_for(id); self.gpu.admit_cell(id, ring, density);
             self.allocations_dirty = true;
             results.push(GeneratedCellResult { id, status });
         }
@@ -430,7 +533,10 @@ impl BrickHub {
         if self.cpu.section_resident(section) {
             self.cpu.touch_section(section.id, ring, frame);
         } else {
-            match self.cpu.admit_section(section.id, ring, frame) {
+            match self
+                .cpu
+                .admit_section(section.id, ring, section.cell_count, frame)
+            {
                 cpu::residency::SectionResidencyDecision::Admit => {}
                 cpu::residency::SectionResidencyDecision::EvictAndAdmit(evicted_id) => {
                     let evicted = Section {
@@ -449,7 +555,7 @@ impl BrickHub {
             for id in section.cell_ids() {
                 self.cpu.finish_generation(id);
                 self.cpu.insert_cell(id, BrickHubCell::default());
-                self.gpu.admit_cell(id, ring);
+                let density = self.density_enabled_for(id); self.gpu.admit_cell(id, ring, density);
             }
             self.allocations_dirty = true;
         }
@@ -570,6 +676,59 @@ impl BrickHub {
         self.cpu.cell_key(id)
     }
 
+    /// Edits a resident cell's density in place, reclassifies its bricks, and
+    /// marks both the CPU cell and its GPU allocation dirty for the next flush.
+    /// The callback receives cell-local corner coordinates (`0..=64` per axis).
+    pub fn edit_cell(
+        &mut self,
+        id: CellID,
+        view_cell: CellID,
+        edit: impl FnOnce(&mut DensityField),
+        material: MaterialID,
+        options: DensityClassifyOptions,
+    ) -> Result<(), BrickHubError> {
+        let handle = self
+            .get_or_admit_cell(id, view_cell, 0)
+            .ok_or(BrickHubError::MissingCell(id))?;
+        handle
+            .with_mut(|cell| {
+                cell.apply_density_edit(edit, material, options);
+            })
+            .map_err(BrickHubError::CellAccess)?;
+        // Brick and index ranges may have been reallocated by the rebuild.
+        self.allocations_dirty = true;
+        Ok(())
+    }
+
+    /// Applies world-space edits as one hub operation over their covered
+    /// cells. Only resident cells are touched; covered cells that are not
+    /// resident are reported in [`EditReport::missing`] and left alone (no
+    /// admission, no fallback fill) — generate them through the normal
+    /// pipeline and re-apply. Cells may appear multiple times in `touched`
+    /// when several edits cover them.
+    pub fn apply_edits(&mut self, edits: &[Box<dyn Edit>]) -> Result<EditReport, BrickHubError> {
+        let mut report = EditReport::default();
+        for edit in edits {
+            for id in edit.covered_cells() {
+                let Some(handle) = self.cpu.cell_handle(id) else {
+                    report.missing.push(id);
+                    continue;
+                };
+                let touched = handle
+                    .with_mut(|cell| edit.apply(id, cell))
+                    .map_err(BrickHubError::CellAccess)?;
+                if touched {
+                    report.touched.push(id);
+                }
+            }
+        }
+        if !report.touched.is_empty() {
+            // Brick and index ranges may have been reallocated by the rebuild.
+            self.allocations_dirty = true;
+        }
+        Ok(report)
+    }
+
     /// Associates a submitted render/compute operation with every cell whose GPU allocation
     /// it references. Eviction waits for this token before reclaiming those ranges.
     pub fn track_gpu_use(
@@ -588,8 +747,11 @@ impl BrickHub {
 
     /// Coordinates CPU snapshots with the GPU store while keeping the public API stable.
     pub fn flush(&mut self, gpu: &dyn GpuDevice) -> Result<(), BrickHubError> {
+        let _span = tracing::info_span!("hub_flush").entered();
         self.gpu.ensure_capacity(gpu)?;
+        let _snap_span = tracing::info_span!("hub_snapshot_uploads").entered();
         let snapshots = self.cpu.snapshot_uploads()?;
+        drop(_snap_span);
         let outcome = self.gpu.flush_snapshots(snapshots, &self.cpu, gpu);
         let restore_error = self
             .cpu
@@ -607,5 +769,65 @@ impl BrickHub {
         let result = self.gpu.compact(&self.cpu, gpu);
         self.allocations_dirty = true;
         result
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use crate::sources::{CellHeightfield, ComposeOp, DensityComposer};
+    use bevy_math::{IVec3, UVec3};
+
+    #[test]
+    fn edit_cell_reclassifies_density_after_a_post_hoc_edit() {
+        let mut hub = BrickHub::new();
+        let cell_id = IVec3::ZERO;
+        let handle = hub.get_or_admit_cell(cell_id, cell_id, 0).unwrap();
+        let field = crate::sources::Heightfield::new(
+            sns_helper::prelude::NoiseSettings::new(0.05, 2, 0.5, 2.0),
+            1122,
+            31.5 * 12.0,
+            20.0,
+            2,
+        );
+        handle
+            .with_mut(|cell| {
+                let composer = DensityComposer::new().with_source(
+                    CellHeightfield::new(field, cell_id),
+                    ComposeOp::Union,
+                    0.0,
+                );
+                cell.from_density(
+                    |corner| composer.sample_cell(cell_id, corner),
+                    1,
+                    DensityClassifyOptions::with_partial_brick_flag(0.0, 1),
+                );
+            })
+            .unwrap();
+        let before = handle.with(|cell| cell.map().active_brick_count()).unwrap();
+        assert!(before > 0);
+
+        // Fill the whole density field with "outside" values; the rebuild must
+        // drop every brick.
+        hub.edit_cell(
+            cell_id,
+            cell_id,
+            |density| {
+                for z in 0..=64 {
+                    for y in 0..=64 {
+                        for x in 0..=64 {
+                            density.set_corner(UVec3::new(x, y, z), 1.0);
+                        }
+                    }
+                }
+            },
+            1,
+            DensityClassifyOptions::with_partial_brick_flag(0.0, 1),
+        )
+        .unwrap();
+        assert_eq!(
+            handle.with(|cell| cell.map().active_brick_count()).unwrap(),
+            0
+        );
     }
 }

@@ -18,12 +18,16 @@ pub struct DeviceAllocator {
 }
 
 impl DeviceAllocator {
-    pub fn admit_cell(&mut self, coord: IVec3, ring: u8) -> &CellAllocation {
+    pub fn admit_cell(&mut self, coord: IVec3, ring: u8, density_enabled: bool) -> &CellAllocation {
         self.allocations.entry(coord).or_insert_with(|| {
             let brick_count = BRICKS_PER_BRICKMAP;
             let material_count = BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK;
             let index_count = INDEX_WORDS_PER_CELL;
-            let density_count = DENSITY_WORDS_PER_CELL;
+            let density_count = if density_enabled {
+                DENSITY_WORDS_PER_CELL
+            } else {
+                0
+            };
 
             // Allocate from free ranges or grow
             let brick_base = self
@@ -38,10 +42,13 @@ impl DeviceAllocator {
                 .indices
                 .alloc(index_count)
                 .expect("index allocation overflow");
-            let density_base = self
-                .density
-                .alloc(density_count)
-                .expect("density allocation overflow");
+            let density_base = if density_enabled {
+                self.density
+                    .alloc(density_count)
+                    .expect("density allocation overflow")
+            } else {
+                0
+            };
             CellAllocation {
                 brick_base,
                 brick_count,
@@ -208,8 +215,10 @@ impl DeviceAllocator {
             .free(allocation.material_base, allocation.material_count);
         self.indices
             .free(allocation.index_base, allocation.index_count);
-        self.density
-            .free(allocation.density_base, allocation.density_count);
+        if allocation.density_count > 0 {
+            self.density
+                .free(allocation.density_base, allocation.density_count);
+        }
     }
     pub fn is_fragmented_for(&self, size: usize) -> bool {
         // Fragmented if we have free ranges but ring is still full
@@ -254,6 +263,37 @@ impl DeviceAllocator {
     /// Lookup a cell allocation
     pub fn get(&self, id: CellID) -> Option<&CellAllocation> {
         self.allocations.get(&id)
+    }
+
+    /// Pre-advances every range allocator so `cells` cells (and `density_cells`
+    /// density-bearing cells) can be admitted without extending capacity.
+    /// Extending capacity is what forces `ensure_capacity` to grow (and
+    /// synchronously copy) the GPU buffers, so reserving up front keeps
+    /// steady-state admissions allocation-free. The reserved space is
+    /// immediately freed: admissions carve out of it normally and the freed
+    /// block merges with later frees as before.
+    pub fn reserve_cells(&mut self, cells: usize, density_cells: usize) {
+        if cells == 0 {
+            return;
+        }
+        let mut reserve = |range: &mut RangeAllocator, per_cell: usize| {
+            if per_cell == 0 {
+                return;
+            }
+            let count = per_cell.saturating_mul(cells);
+            if let Ok(base) = range.alloc(count) {
+                range.free(base, count);
+            }
+        };
+        reserve(&mut self.bricks, BRICKS_PER_BRICKMAP);
+        reserve(&mut self.materials, BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK);
+        reserve(&mut self.indices, INDEX_WORDS_PER_CELL);
+        if density_cells > 0 {
+            let count = DENSITY_WORDS_PER_CELL.saturating_mul(density_cells);
+            if let Ok(base) = self.density.alloc(count) {
+                self.density.free(base, count);
+            }
+        }
     }
 
     pub fn is_gpu_quarantined(&self, id: CellID) -> bool {

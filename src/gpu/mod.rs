@@ -2,23 +2,40 @@ pub(crate) mod allocators;
 pub(crate) mod device;
 pub mod grid;
 pub(crate) mod scheduler;
-use crate::consts::{BRICKS_PER_BRICKMAP, CellID};
+use crate::consts::{BRICKS_PER_BRICKMAP, MATERIALS_PER_WORD, CellID};
 
 use crate::cpu::{CellUploadSnapshot, StorageType};
 
 use crate::{BrickHubError, CellKey, CellStore, CompactionFailure};
-use allocators::DeviceAllocator;
+use allocators::{CompactionReservation, DeviceAllocator};
 use device::Buffers;
 use scheduler::DeviceScheduler;
 use sns_helper::prelude::{GpuCompletion, GpuDevice, GpuError};
 use std::collections::HashSet;
 
-/// Owns GPU allocations, buffers, and submitted GPU work.
-#[derive(Default)]
 pub(crate) struct GpuStore {
     buffers: Buffers,
     allocator: DeviceAllocator,
     scheduler: DeviceScheduler,
+    compaction_pending: Option<PendingCompaction>,
+    density_enabled: bool,
+}
+
+impl Default for GpuStore {
+    fn default() -> Self {
+        Self {
+            buffers: Buffers::default(),
+            allocator: DeviceAllocator::default(),
+            scheduler: DeviceScheduler::default(),
+            compaction_pending: None,
+            density_enabled: true,
+        }
+    }
+}
+
+struct PendingCompaction {
+    reservations: Vec<CompactionReservation>,
+    completions: Vec<Box<dyn GpuCompletion>>,
 }
 
 impl GpuStore {
@@ -26,8 +43,21 @@ impl GpuStore {
         self.buffers.handles()
     }
 
-    pub(crate) fn admit_cell(&mut self, id: CellID, ring: u8) {
-        self.allocator.admit_cell(id, ring);
+    pub(crate) fn set_density_enabled(&mut self, enabled: bool) {
+        self.density_enabled = enabled;
+    }
+
+    pub(crate) fn density_enabled(&self) -> bool {
+        self.density_enabled
+    }
+
+    pub(crate) fn admit_cell(&mut self, id: CellID, ring: u8, density_enabled: bool) {
+        self.allocator.admit_cell(id, ring, density_enabled);
+    }
+
+    pub(crate) fn reserve_cells(&mut self, cells: usize, density_cells: usize) {
+        self.allocator
+            .reserve_cells(cells, density_cells.min(cells));
     }
 
     pub(crate) fn allocation(&self, id: CellID) -> Option<allocators::CellAllocation> {
@@ -43,6 +73,13 @@ impl GpuStore {
     }
 
     pub(crate) fn complete_eviction(&mut self, key: CellKey) -> Result<bool, GpuError> {
+        if self
+            .compaction_pending
+            .as_ref()
+            .is_some_and(|pending| pending.reservations.iter().any(|r| r.id() == key.id))
+        {
+            return Ok(false);
+        }
         if !self.scheduler.cell_is_idle(key)? {
             return Ok(false);
         }
@@ -57,13 +94,23 @@ impl GpuStore {
     }
 
     pub(crate) fn ensure_capacity(&mut self, gpu: &dyn GpuDevice) -> Result<(), BrickHubError> {
+        let _span = tracing::info_span!("gpu_ensure_capacity").entered();
         self.buffers.ensure_capacity(
             gpu,
             self.allocator.brick_capacity(),
-            self.allocator.material_capacity(),
+            // The GPU materials buffer packs two 16-bit references per u32
+            // word, so the element-capacity reservation halves.
+            self.allocator.material_capacity().div_ceil(MATERIALS_PER_WORD),
             self.allocator.index_capacity(),
-            self.allocator.density_capacity(),
+            if self.density_enabled {
+                self.allocator.density_capacity()
+            } else {
+                0
+            },
         )?;
+
+        gpu.flush_retired_buffers()?;
+        drop(_span);
         Ok(())
     }
 
@@ -73,6 +120,7 @@ impl GpuStore {
         cells: &CellStore,
         gpu: &dyn GpuDevice,
     ) -> FlushOutcome {
+        let _span = tracing::info_span!("gpu_flush_snapshots", cells = snapshots.len()).entered();
         let mut first_error = None;
         let mut blocked_cells = HashSet::new();
         if let Err(failure) = self.run_compaction(cells, gpu) {
@@ -103,6 +151,7 @@ impl GpuStore {
             }
         }
 
+        let _bind_span = tracing::info_span!("gpu_bind_destinations").entered();
         if let Err(error) = self.bind_snapshot_destinations(&mut upload_snapshots, cells) {
             first_error.get_or_insert(error);
             restore_snapshots.extend(upload_snapshots);
@@ -112,6 +161,9 @@ impl GpuStore {
             };
         }
 
+        drop(_bind_span);
+        let _upload_span =
+            tracing::info_span!("gpu_delta_uploads", cells = upload_snapshots.len()).entered();
         if let Err(error) =
             self.scheduler
                 .execute_delta_uploads(&upload_snapshots, cells, &self.buffers, gpu)
@@ -119,6 +171,8 @@ impl GpuStore {
             first_error.get_or_insert(error.into());
             restore_snapshots.extend(upload_snapshots);
         }
+        drop(_upload_span);
+        drop(_span);
         FlushOutcome {
             restore_snapshots,
             error: first_error,
@@ -140,31 +194,64 @@ impl GpuStore {
         cells: &CellStore,
         gpu: &dyn GpuDevice,
     ) -> Result<(), CompactionFailure> {
+        if let Some(pending) = self.compaction_pending.take() {
+            let mut all_complete = true;
+            let mut completion_error = None;
+            for completion in &pending.completions {
+                match completion.is_complete() {
+                    Ok(true) => {}
+                    Ok(false) => all_complete = false,
+                    Err(error) => {
+                        all_complete = false;
+                        completion_error.get_or_insert(error);
+                    }
+                }
+            }
+            if let Some(error) = completion_error {
+                // A copy failed on the GPU: quarantine and retry later.
+                let result = self.allocator.quarantine_compaction(&pending.reservations);
+                result.map_err(|e| CompactionFailure::safe(BrickHubError::Allocation(e)))?;
+                return Err(CompactionFailure {
+                    error: BrickHubError::Gpu(error),
+                    uncertain_cells: pending.reservations.iter().map(|r| r.id()).collect(),
+                });
+            }
+            if all_complete {
+                self.allocator
+                    .commit_compaction(&pending.reservations)
+                    .map_err(|e| CompactionFailure::safe(BrickHubError::Allocation(e)))?;
+                return Ok(());
+            }
+            // Still in flight: put it back and skip this frame.
+            self.compaction_pending = Some(pending);
+            return Ok(());
+        }
+
         let reservations = self
             .reserve_compaction_if_needed(cells)
             .map_err(CompactionFailure::safe)?;
         let Some(reservations) = reservations else {
             return Ok(());
         };
-        self.execute_compaction_reservations(&reservations, cells, gpu)
+        self.execute_compaction_reservations(reservations, cells, gpu)
     }
 
     fn execute_compaction_reservations(
         &mut self,
-        reservations: &[allocators::CompactionReservation],
+        reservations: Vec<allocators::CompactionReservation>,
         cells: &CellStore,
         gpu: &dyn GpuDevice,
     ) -> Result<(), CompactionFailure> {
         if let Err(error) = self.ensure_capacity(gpu) {
             self.allocator
-                .cancel_compaction(reservations)
+                .cancel_compaction(&reservations)
                 .map_err(|error| CompactionFailure::safe(BrickHubError::Allocation(error)))?;
             return Err(CompactionFailure::safe(error));
         }
-        for reservation in reservations {
+        for reservation in &reservations {
             let Some(key) = cells.cell_key(reservation.id()) else {
                 self.allocator
-                    .cancel_compaction(reservations)
+                    .cancel_compaction(&reservations)
                     .map_err(|error| CompactionFailure::safe(BrickHubError::Allocation(error)))?;
                 return Err(CompactionFailure::safe(BrickHubError::MissingCell(
                     reservation.id(),
@@ -173,36 +260,44 @@ impl GpuStore {
             self.scheduler.enqueue_migration_for_key(reservation, key);
         }
         if let Err(error) = self.scheduler.resolve_migrations() {
-            let cleanup = self.allocator.cancel_compaction(reservations);
+            let cleanup = self.allocator.cancel_compaction(&reservations);
             cleanup.map_err(|error| CompactionFailure::safe(BrickHubError::Allocation(error)))?;
             return Err(CompactionFailure::safe(BrickHubError::MigrationResolve(
                 error,
             )));
         }
-        if let Err(failure) = self.scheduler.execute_migrations(&self.buffers, gpu) {
-            let uncertain_cells = if failure.destination_uncertain {
-                let result = self.allocator.quarantine_compaction(reservations);
-                result
-                    .map_err(|error| CompactionFailure::safe(BrickHubError::Allocation(error)))?;
-                reservations
-                    .iter()
-                    .map(|reservation| reservation.id())
-                    .collect()
-            } else {
-                let result = self.allocator.cancel_compaction(reservations);
-                result
-                    .map_err(|error| CompactionFailure::safe(BrickHubError::Allocation(error)))?;
-                HashSet::new()
-            };
-            return Err(CompactionFailure {
-                error: BrickHubError::Gpu(failure.error),
-                uncertain_cells,
-            });
+        match self.scheduler.submit_migrations(&self.buffers, gpu) {
+            Ok(completions) => {
+                // Defer the commit until the GPU copies finish; poll across frames.
+                self.compaction_pending = Some(PendingCompaction {
+                    reservations,
+                    completions,
+                });
+                Ok(())
+            }
+            Err(failure) => {
+                let uncertain_cells = if failure.destination_uncertain {
+                    let result = self.allocator.quarantine_compaction(&reservations);
+                    result.map_err(|error| {
+                        CompactionFailure::safe(BrickHubError::Allocation(error))
+                    })?;
+                    reservations
+                        .iter()
+                        .map(|reservation| reservation.id())
+                        .collect()
+                } else {
+                    let result = self.allocator.cancel_compaction(&reservations);
+                    result.map_err(|error| {
+                        CompactionFailure::safe(BrickHubError::Allocation(error))
+                    })?;
+                    HashSet::new()
+                };
+                return Err(CompactionFailure {
+                    error: BrickHubError::Gpu(failure.error),
+                    uncertain_cells,
+                });
+            }
         }
-        self.allocator
-            .commit_compaction(reservations)
-            .map_err(|error| CompactionFailure::safe(BrickHubError::Allocation(error)))?;
-        Ok(())
     }
 
     fn bind_snapshot_destinations(
@@ -217,10 +312,31 @@ impl GpuStore {
             if !cells.is_resident_key(snapshot.key) {
                 return Err(BrickHubError::CellEvicting(snapshot.id));
             }
+            // Density is skipped when the consumer never samples it (blocky
+            // mode) OR when this particular cell has no GPU density range
+            // (heightmap-LOD sections via `set_no_density_sections`). Without
+            // the per-cell check, a no-density cell's dirty Density range
+            // would be written to `density_base = 0`, clobbering the first
+            // real cell's density and producing garbage terrain geometry. The
+            // CPU density field stays intact; it just isn't uploaded.
+            snapshot.ranges.retain(|range| match range.storage {
+                StorageType::Density => {
+                    self.density_enabled && allocation.get_density_count() > 0
+                }
+                _ => true,
+            });
             for range in &mut snapshot.ranges {
                 let base = match range.storage {
                     StorageType::Brick => allocation.get_brick_base(),
-                    StorageType::Material => allocation.get_material_base(),
+                    // Material destinations are word indices in the GPU
+                    // materials buffer (two packed 16-bit references per u32
+                    // word). Material reservations are whole-cell element
+                    // ranges with even bases, so the conversion is exact even
+                    // for odd single-voxel element offsets (the word upload
+                    // widens to word boundaries on the CPU side).
+                    StorageType::Material => {
+                        (allocation.get_material_base() + range.from) / MATERIALS_PER_WORD
+                    }
                     StorageType::Indices => allocation.get_index_base(),
                     StorageType::Density => allocation.get_density_base(),
                 };
@@ -237,6 +353,9 @@ impl GpuStore {
         cells: &CellStore,
     ) -> Result<Option<Vec<allocators::CompactionReservation>>, BrickHubError> {
         let ring = 0;
+        if self.compaction_pending.is_some() {
+            return Ok(None);
+        }
         if !self.allocator.is_fragmented_for(BRICKS_PER_BRICKMAP) {
             return Ok(None);
         }
