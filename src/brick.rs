@@ -42,6 +42,22 @@ impl Brick {
             .map(|&m| m.count_ones() as usize)
             .sum()
     }
+    pub(crate) fn occupied_voxel_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.occupancy
+            .iter()
+            .enumerate()
+            .flat_map(|(word_index, word)| {
+                let mut remaining = *word;
+                std::iter::from_fn(move || {
+                    if remaining == 0 {
+                        return None;
+                    }
+                    let bit = remaining.trailing_zeros() as usize;
+                    remaining &= remaining - 1;
+                    Some(word_index * u64::BITS as usize + bit)
+                })
+            })
+    }
 
     pub fn get_raw_index(&self) -> RawIndex {
         self.raw_index
@@ -61,12 +77,12 @@ impl Brick {
         self.set_lod(voxel);
     }
 
-    pub fn fill_solid<K: IndexKind>(&mut self, material_base: u32) {
+    pub fn fill_solid<K: IndexKind>(&mut self, mat_base: u32) {
         self.occupancy = [u64::MAX; 8];
         self.lod_mask_4x4x4 = u64::MAX;
         self.lod_mask_2x2x2 = u8::MAX;
         self.lod_mask_1x1x1 = 1;
-        self.set_start_index::<K>(material_base);
+        self.set_start_index::<K>(mat_base);
     }
 
     pub fn get_lod_4x4x4_idx(&self, coord: UVec3) -> usize {
@@ -144,6 +160,7 @@ impl Brick {
         }
     }
 }
+
 #[repr(transparent)]
 #[derive(Clone, Copy, Default)]
 pub struct BrickStatusMask {
@@ -174,15 +191,15 @@ impl BrickStatusGrid {
         }
     }
 
-    pub fn set_active(&mut self, brick_index: usize) {
-        let word = brick_index >> 5;
-        let bit = brick_index & 31;
+    pub fn set_active(&mut self, brick_idx: usize) {
+        let word = brick_idx >> 5;
+        let bit = brick_idx & 31;
         self.masks[word].set_loaded(bit as u8);
     }
 
-    pub fn set_inactive(&mut self, brick_index: usize) {
-        let word = brick_index >> 5;
-        let bit = brick_index & 31;
+    pub fn set_inactive(&mut self, brick_idx: usize) {
+        let word = brick_idx >> 5;
+        let bit = brick_idx & 31;
         self.masks[word].clear_loaded(bit as u8);
     }
 }

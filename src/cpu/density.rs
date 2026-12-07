@@ -107,15 +107,19 @@ impl DensityField {
 
     pub fn fill_from_fn(&mut self, mut sample: impl FnMut(UVec3) -> f32) {
         let corner_count = DENSITY_CORNERS_PER_CELL;
+
         for word_index in 0..DENSITY_WORDS_PER_CELL {
             let mut word = 0u32;
+
             for lane in 0..DENSITY_CORNERS_PER_WORD {
                 let index = word_index * DENSITY_CORNERS_PER_WORD + lane;
+
                 let value = if index < corner_count {
                     sample(corner_position(index))
                 } else {
                     DENSITY_UNSET
                 };
+
                 word |= u32::from(quantize(value)) << (lane * 8);
             }
             self.words[word_index] = word;
@@ -124,13 +128,16 @@ impl DensityField {
 
     pub fn fill_from_values(&mut self, values: &[f32]) {
         assert_eq!(values.len(), DENSITY_CORNERS_PER_CELL);
+
         for word_index in 0..DENSITY_WORDS_PER_CELL {
             let mut word = 0u32;
+
             for lane in 0..DENSITY_CORNERS_PER_WORD {
                 let index = word_index * DENSITY_CORNERS_PER_WORD + lane;
                 let value = values.get(index).copied().unwrap_or(DENSITY_UNSET);
                 word |= u32::from(quantize(value)) << (lane * 8);
             }
+
             self.words[word_index] = word;
         }
     }
@@ -152,6 +159,7 @@ impl DensityField {
         let lane = index % DENSITY_CORNERS_PER_WORD;
         let shift = lane * 8;
         let mask = !(0xffu32 << shift);
+
         self.words[word_index] =
             (self.words[word_index] & mask) | (u32::from(quantize(value)) << shift);
         word_index

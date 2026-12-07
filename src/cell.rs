@@ -1,6 +1,6 @@
 use crate::consts::{
-    BRICKS_PER_BRICKMAP, BrickID, CELL_SIZE, CellID, DENSITY_CORNERS_PER_AXIS,
-    DENSITY_WORDS_PER_CELL, INDEX_WORDS_PER_CELL, MaterialID, VOXELS_PER_BRICK,
+    BRICKS_PER_BRICKMAP, CELL_SIZE, DENSITY_CORNERS_PER_AXIS, DENSITY_WORDS_PER_CELL,
+    INDEX_WORDS_PER_CELL, MaterialID, VOXELS_PER_BRICK,
 };
 use crate::cpu::density::{DensityClassifyOptions, DensityField};
 use crate::cpu::material::{voxel_mesh_flag, with_voxel_mesh_flag};
@@ -161,7 +161,7 @@ impl BrickHubCell {
     /// dirty so the next upload flush sends the changed references.
     pub fn assign_material_bands(
         &mut self,
-        cell_id: CellID,
+        cell_id: IVec3,
         height: &crate::sources::Heightfield,
         bands: &[(u32, MaterialID)],
     ) {
@@ -195,10 +195,8 @@ impl BrickHubCell {
                         if nx == 0 && nz == 0 {
                             continue;
                         }
-                        nearest_surface = nearest_surface.min(height.height_at(
-                            world_x + nx as f32,
-                            world_z + nz as f32,
-                        ));
+                        nearest_surface = nearest_surface
+                            .min(height.height_at(world_x + nx as f32, world_z + nz as f32));
                     }
                 }
                 for local_y in 0..CELL_SIZE as u32 {
@@ -206,8 +204,9 @@ impl BrickHubCell {
                     if depth < 0.0 {
                         continue;
                     }
-                    let Some((max_depth, material)) =
-                        bands.iter().find(|(max_depth, _)| depth < *max_depth as f32)
+                    let Some((_max_depth, material)) = bands
+                        .iter()
+                        .find(|(max_depth, _)| depth < *max_depth as f32)
                     else {
                         continue;
                     };
@@ -254,14 +253,14 @@ impl BrickHubCell {
         }))
     }
 
-    pub fn insert(&mut self, voxel: BrickID, material: MaterialID) {
+    pub fn insert(&mut self, voxel: UVec3, material: MaterialID) {
         let events = self.map.insert(voxel, material);
         for event in events {
             self.apply_event(event);
         }
     }
 
-    pub fn set_voxel_mesh_flag(&mut self, voxel: BrickID, enabled: bool) -> bool {
+    pub fn set_voxel_mesh_flag(&mut self, voxel: UVec3, enabled: bool) -> bool {
         let Some(material) = self.map.voxel_material(voxel) else {
             return false;
         };
@@ -276,7 +275,7 @@ impl BrickHubCell {
         true
     }
 
-    pub fn remove(&mut self, voxel: BrickID) {
+    pub fn remove(&mut self, voxel: UVec3) {
         let events = self.map.remove(voxel);
 
         for event in events {
@@ -320,10 +319,6 @@ impl BrickHubCell {
 
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
-    }
-
-    pub fn local_bounds(&self) -> (UVec3, UVec3) {
-        self.map.local_bounds()
     }
 
     pub fn fill_box(&mut self, min: UVec3, max: UVec3, material: MaterialID, mode: map::FillMode) {
@@ -445,7 +440,7 @@ pub struct CellHandle {
 }
 
 impl CellHandle {
-    pub fn id(&self) -> CellID {
+    pub fn id(&self) -> IVec3 {
         self.key.id
     }
 
@@ -506,24 +501,24 @@ impl CellHandle {
 /// Identifies one admission lifetime at a spatial coordinate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct CellKey {
-    pub id: CellID,
+    pub id: IVec3,
     pub generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellAccessError {
-    Inactive(CellID),
-    Poisoned(CellID),
+    Inactive(IVec3),
+    Poisoned(IVec3),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GenerationToken {
-    id: CellID,
+    id: IVec3,
     epoch: u64,
 }
 
 impl GenerationToken {
-    pub fn id(self) -> CellID {
+    pub fn id(self) -> IVec3 {
         self.id
     }
     pub fn epoch(self) -> u64 {
@@ -581,18 +576,15 @@ pub enum GeneratedCellStatus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeneratedCellResult {
-    pub id: CellID,
+    pub id: IVec3,
     pub status: GeneratedCellStatus,
 }
 
 #[cfg(test)]
 mod material_band_tests {
     use super::*;
-    use crate::cache::WORLD_SEED;
     use crate::cpu::material::{color_index, solid_material};
-    use crate::sources::{
-        CellHeightfield, ComposeOp, DensityComposer, Heightfield,
-    };
+    use crate::sources::{CellHeightfield, ComposeOp, DensityComposer, Heightfield};
     use sns_helper::prelude::NoiseSettings;
 
     /// Same heightfield construction as the demo terrain in `src/terrain.rs`
@@ -601,7 +593,7 @@ mod material_band_tests {
     fn fixture_heightfield() -> Heightfield {
         Heightfield::new(
             NoiseSettings::new(0.05, 2, 0.5, 2.0),
-            WORLD_SEED as i32,
+            0 as i32,
             31.5 * 12.0,
             20.0,
             2,
@@ -650,7 +642,11 @@ mod material_band_tests {
         let mut steep_columns = 0usize;
         let mut failures: Vec<String> = Vec::new();
 
-        for cell_id in [IVec3::new(0, 0, 0), IVec3::new(1, 0, 0), IVec3::new(2, 0, 2)] {
+        for cell_id in [
+            IVec3::new(0, 0, 0),
+            IVec3::new(1, 0, 0),
+            IVec3::new(2, 0, 2),
+        ] {
             let cell_base = cell_id.as_vec3() * CELL_SIZE as f32;
             let composer = DensityComposer::new().with_source(
                 CellHeightfield::new(heightfield.clone(), cell_id),
@@ -674,19 +670,18 @@ mod material_band_tests {
                     // synthetic vertices underground on steep terrain).
                     let world_x = cell_base.x + x as f32;
                     let world_z = cell_base.z + z as f32;
-                    let surface_local =
-                        heightfield.height_at(world_x, world_z) - cell_base.y;
+                    let surface_local = heightfield.height_at(world_x, world_z) - cell_base.y;
                     if !(2.0..(CELL_SIZE - 2) as f32).contains(&surface_local) {
                         continue;
                     }
                     let neighbor_drop = (heightfield.height_at(world_x + 1.0, world_z)
                         - heightfield.height_at(world_x, world_z))
                     .abs()
-                        .max(
-                            (heightfield.height_at(world_x, world_z + 1.0)
-                                - heightfield.height_at(world_x, world_z))
-                            .abs(),
-                        );
+                    .max(
+                        (heightfield.height_at(world_x, world_z + 1.0)
+                            - heightfield.height_at(world_x, world_z))
+                        .abs(),
+                    );
                     // A column is only diagnostic when the surface drops fast
                     // enough for neighbouring probe corners to reach the dirt
                     // band (depth >= grass depth).
@@ -702,36 +697,20 @@ mod material_band_tests {
                     // full voxel behind on those axes — the case fractional
                     // fragment samples never exercise. Plus one fractional
                     // fragment position off the surface.
-                    let mut positions = vec![Vec3::new(
-                        x as f32,
-                        surface_local,
-                        z as f32,
-                    )];
+                    let mut positions = vec![Vec3::new(x as f32, surface_local, z as f32)];
                     let next_x = heightfield.height_at(world_x + 1.0, world_z);
                     let next_z = heightfield.height_at(world_x, world_z + 1.0);
                     let x_edge_lo = surface_local.min(next_x - cell_base.y).ceil() as i32;
                     let x_edge_hi = surface_local.max(next_x - cell_base.y).floor() as i32;
                     for edge_y in x_edge_lo..=x_edge_hi {
-                        positions.push(Vec3::new(
-                            x as f32 + 0.5,
-                            edge_y as f32,
-                            z as f32,
-                        ));
+                        positions.push(Vec3::new(x as f32 + 0.5, edge_y as f32, z as f32));
                     }
                     let z_edge_lo = surface_local.min(next_z - cell_base.y).ceil() as i32;
                     let z_edge_hi = surface_local.max(next_z - cell_base.y).floor() as i32;
                     for edge_y in z_edge_lo..=z_edge_hi {
-                        positions.push(Vec3::new(
-                            x as f32,
-                            edge_y as f32,
-                            z as f32 + 0.5,
-                        ));
+                        positions.push(Vec3::new(x as f32, edge_y as f32, z as f32 + 0.5));
                     }
-                    positions.push(Vec3::new(
-                        x as f32 + 0.3,
-                        surface_local,
-                        z as f32 + 0.7,
-                    ));
+                    positions.push(Vec3::new(x as f32 + 0.3, surface_local, z as f32 + 0.7));
                     for local in positions {
                         let material = probe_iso_fragment(&cell, local);
                         if color_index(material) != 0 {
@@ -757,4 +736,3 @@ mod material_band_tests {
         );
     }
 }
-

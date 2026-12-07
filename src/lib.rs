@@ -1,17 +1,16 @@
 mod brick;
 mod cell;
-pub mod cache;
 mod consts;
 mod cpu;
+pub mod edit;
 mod gpu;
 mod palette;
-pub mod edit;
 pub mod sources;
 
-use bevy_math::Vec3;
+use bevy_math::{IVec2, IVec3, UVec3, Vec3};
 use cpu::CellStore;
 use cpu::density::{DensityClassifyOptions, DensityField};
-use cpu::residency::{SECTION_CELL_LAYERS, Section, SectionId, section_of_cell};
+use cpu::residency::{SECTION_CELL_LAYERS, Section, section_of_cell};
 use gpu::GpuStore;
 use palette::{InvalidMaterialReference, MaterialPalette};
 use std::collections::HashSet;
@@ -23,17 +22,15 @@ use cell::{
 
 use sns_helper::prelude::{GpuCompletion, GpuDevice, GpuError};
 
-use consts::{CellID, MaterialID};
+use consts::MaterialID;
 use edit::{Edit, EditReport};
 use gpu::allocators::CellAllocation;
 use gpu::device::GpuBufferHandles;
 
 pub mod prelude {
-    pub use crate::{BrickHub, BrickHubError, BrickhubError, Error, SectionGeneration};
     pub use crate::cell::{
         BrickHubCell, CellAccessError, CellBuildError, CellDirtyRanges, CellHandle, CellKey,
-        CellSnapshot,
-        GeneratedCell, GeneratedCellResult, GeneratedCellStatus, GenerationToken,
+        CellSnapshot, GeneratedCell, GeneratedCellResult, GeneratedCellStatus, GenerationToken,
     };
     pub use crate::consts::*;
     pub use crate::cpu::density::{DensityClassifyOptions, DensityField};
@@ -43,17 +40,14 @@ pub mod prelude {
         CellHeightfield, ComposeOp, DensityComposer, DensitySource, Heightfield, NoiseCaves,
         box_sdf, noise_fbm, sphere,
     };
-    // Clipmap ring schedule: the shared source of truth for residency budgets,
-    // camera-driven LOD ladders, and transition-side derivation.
+    pub use crate::{BrickHub, BrickHubError, BrickhubError, Error, SectionGeneration};
+
     pub use crate::cpu::residency::{
-        classify_ring, classify_section, section_cell, section_of_cell, ClipmapRing, Section,
-        SectionId, SectionID, SectionResidencyDecision, CLIPMAP_RINGS, SECTION_CELL_LAYERS,
+        CLIPMAP_RINGS, ClipmapRing, SECTION_CELL_LAYERS, Section, SectionResidencyDecision,
+        classify_ring, classify_section, section_cell, section_of_cell,
     };
 
-    pub use crate::cpu::map::{
-        BrickMap, FillMode, brick_index_to_voxel, clamp_to_cell, oob_cell, past_cell_roof,
-        voxel_in_brick,
-    };
+    pub use crate::cpu::map::{BrickMap, FillMode};
     pub use crate::cpu::material::{
         MaterialKind, color_index, encode_material, material_kind, property_index, solid_material,
         voxel_mesh_flag, with_voxel_mesh_flag,
@@ -71,23 +65,91 @@ pub mod prelude {
     };
 }
 
+#[inline]
+pub fn voxel_to_index(voxel: UVec3, dimensions: UVec3) -> u32 {
+    assert!(dimensions.x > 0 && dimensions.y > 0 && dimensions.z > 0);
+
+    let x = voxel.x % dimensions.x;
+    let y = voxel.y % dimensions.y;
+    let z = voxel.z % dimensions.z;
+
+    x + dimensions.x * y + dimensions.x * dimensions.y * z
+}
+
+#[inline]
+pub fn index_to_voxel(index: u32, dimensions: UVec3) -> UVec3 {
+    assert!(dimensions.x > 0 && dimensions.y > 0 && dimensions.z > 0);
+
+    let plane = dimensions.x * dimensions.y;
+    UVec3::new(
+        index % dimensions.x,
+        (index / dimensions.x) % dimensions.y,
+        index / plane,
+    )
+}
+
+pub fn flip_y_vec(vec: UVec3, scale: u32) -> UVec3 {
+    UVec3::new(vec.x, flip_y(vec.y, scale), vec.z)
+}
+
+#[inline]
+pub fn flip_y(y: u32, height: u32) -> u32 {
+    assert!(height > 0 && y < height);
+    height - 1 - y
+}
+
+#[inline]
+pub fn box_dim(min: UVec3, max: UVec3) -> UVec3 {
+    UVec3::new(max.x - min.x + 1, max.y - min.y + 1, max.z - min.z + 1)
+}
+
+#[inline]
+pub fn oob(point: IVec3, dimensions: IVec3) -> bool {
+    point.x < 0
+        || point.y < 0
+        || point.z < 0
+        || point.x >= dimensions.x
+        || point.y >= dimensions.y
+        || point.z >= dimensions.z
+}
+
+#[inline]
+pub fn past_roof(point: IVec3, dimensions: IVec3) -> bool {
+    // True only when a coordinate is strictly beyond the last valid index.
+    point.x >= dimensions.x || point.y >= dimensions.y || point.z >= dimensions.z
+}
+
+#[inline]
+pub fn clamp_to_pos(point: IVec3, dimensions: IVec3) -> UVec3 {
+    assert!(dimensions.x > 0 && dimensions.y > 0 && dimensions.z > 0);
+
+    UVec3::new(
+        point.x.clamp(0, dimensions.x - 1) as u32,
+        point.y.clamp(0, dimensions.y - 1) as u32,
+        point.z.clamp(0, dimensions.z - 1) as u32,
+    )
+}
+
 #[derive(Debug)]
 pub enum BrickHubError {
     Gpu(GpuError),
     Allocation(gpu::allocators::AllocationError),
     MigrationResolve(gpu::scheduler::MigrationResolveError),
     CellGrid(gpu::grid::CellGridError),
-    CellPoisoned(CellID),
-    MissingAllocation(CellID),
-    MissingCell(CellID),
-    CellEvicting(CellID),
+    CellPoisoned(IVec3),
+    MissingAllocation(IVec3),
+    MissingCell(IVec3),
+    CellEvicting(IVec3),
     CellAccess(CellAccessError),
-    InvalidMaterial { material: MaterialID, reason: String },
+    InvalidMaterial {
+        material: MaterialID,
+        reason: String,
+    },
 }
 
 struct CompactionFailure {
     error: BrickHubError,
-    uncertain_cells: HashSet<CellID>,
+    uncertain_cells: HashSet<IVec3>,
 }
 
 impl CompactionFailure {
@@ -152,7 +214,12 @@ pub struct BrickHub {
     /// Sections whose cells never need a GPU density range (e.g. coarse
     /// heightmap sections driven by compact CPU heights). Populated by the
     /// renderer; checked on each admission.
-    no_density_sections: HashSet<SectionId>,
+    no_density_sections: HashSet<IVec2>,
+    /// When true, the caller owns wanted-set residency and explicit eviction
+    /// (`begin_evict` / `process_evictions`), so `begin_section_generation` and
+    /// `commit_generated_sections` skip `classify_section` gating and
+    /// `ResidencyManager`'s per-ring LRU auto-eviction.
+    external_residency: bool,
 }
 
 impl BrickHub {
@@ -160,11 +227,23 @@ impl BrickHub {
         Self::default()
     }
 
+    /// Configures whether the caller manages section residency externally
+    /// (wanted-set streaming). When `true`, `begin_section_generation` and
+    /// `commit_generated_sections` accept sections at any distance and never
+    /// auto-evict resident cells via the internal per-ring LRU.
+    pub fn set_external_residency(&mut self, external: bool) {
+        self.external_residency = external;
+    }
+
+    pub fn external_residency(&self) -> bool {
+        self.external_residency
+    }
+
     /// When false, no GPU density range is admitted for newly uploaded cells
     /// and the density buffer is kept at a one-word placeholder. Use this for
     /// consumers that never sample density (e.g. blocky voxel meshing with
     /// compact CPU heightmap heights). The CPU-side density field is unchanged
-    /// and still round-trips through the disk cache.
+    /// and remains available for CPU-side classification and queries.
     pub fn set_gpu_density_enabled(&mut self, enabled: bool) {
         self.gpu.set_density_enabled(enabled);
         self.allocations_dirty = true;
@@ -187,11 +266,11 @@ impl BrickHub {
     /// admitted afterwards skip that range; already-admitted cells keep theirs
     /// until evicted/re-admitted. Passing an empty set re-enables density for
     /// every section.
-    pub fn set_no_density_sections(&mut self, sections: HashSet<SectionId>) {
+    pub fn set_no_density_sections(&mut self, sections: HashSet<IVec2>) {
         self.no_density_sections = sections;
     }
 
-    fn density_enabled_for(&self, id: CellID) -> bool {
+    fn density_enabled_for(&self, id: IVec3) -> bool {
         self.gpu.density_enabled() && !self.no_density_sections.contains(&section_of_cell(id))
     }
 
@@ -203,7 +282,7 @@ impl BrickHub {
     /// True while a generation job for `id` is in flight. Recenter/rotation
     /// fill must skip such cells: starting a second job supersedes the first
     /// token and throws away its result (`GeneratedCellStatus::Stale`).
-    pub fn has_pending_generation(&self, id: CellID) -> bool {
+    pub fn has_pending_generation(&self, id: IVec3) -> bool {
         self.cpu.has_pending_generation(id)
     }
 
@@ -259,8 +338,8 @@ impl BrickHub {
 
     pub fn get_or_admit_cell(
         &mut self,
-        id: CellID,
-        view_cell: CellID,
+        id: IVec3,
+        view_cell: IVec3,
         frame: u64,
     ) -> Option<CellHandle> {
         let ring = self.cpu.classify_ring(id, view_cell)?;
@@ -270,7 +349,8 @@ impl BrickHub {
                 cpu::residency::ResidencyDecision::Admit => {
                     self.cpu.finish_generation(id);
                     self.cpu.insert_cell(id, BrickHubCell::default());
-                    let density = self.density_enabled_for(id); self.gpu.admit_cell(id, ring, density);
+                    let density = self.density_enabled_for(id);
+                    self.gpu.admit_cell(id, ring, density);
                     self.allocations_dirty = true;
                 }
 
@@ -281,7 +361,8 @@ impl BrickHub {
                     }
                     self.cpu.finish_generation(id);
                     self.cpu.insert_cell(id, BrickHubCell::default());
-                    let density = self.density_enabled_for(id); self.gpu.admit_cell(id, ring, density);
+                    let density = self.density_enabled_for(id);
+                    self.gpu.admit_cell(id, ring, density);
                     self.allocations_dirty = true;
                 }
 
@@ -300,7 +381,7 @@ impl BrickHub {
 
     /// Starts a CPU generation job without reserving residency or GPU memory.
     /// A newer request for the same cell invalidates any earlier token.
-    pub fn begin_generation(&mut self, id: CellID, view_cell: CellID) -> Option<GenerationToken> {
+    pub fn begin_generation(&mut self, id: IVec3, view_cell: IVec3) -> Option<GenerationToken> {
         if self.cpu.contains(id) {
             return None;
         }
@@ -317,7 +398,7 @@ impl BrickHub {
     pub fn commit_generated_cells(
         &mut self,
         generated: impl IntoIterator<Item = GeneratedCell>,
-        view_cell: CellID,
+        view_cell: IVec3,
         frame: u64,
     ) -> Vec<GeneratedCellResult> {
         let mut results = Vec::new();
@@ -392,7 +473,8 @@ impl BrickHub {
                 }
             }
             self.cpu.insert_cell(id, cell);
-            let density = self.density_enabled_for(id); self.gpu.admit_cell(id, ring, density);
+            let density = self.density_enabled_for(id);
+            self.gpu.admit_cell(id, ring, density);
             self.allocations_dirty = true;
             results.push(GeneratedCellResult { id, status });
         }
@@ -404,10 +486,12 @@ impl BrickHub {
     pub fn begin_section_generation(
         &mut self,
         section: Section,
-        view_section: SectionId,
+        view_section: IVec2,
         _frame: u64,
     ) -> Option<SectionGeneration> {
-        self.cpu.classify_section(section.id, view_section)?;
+        if !self.external_residency {
+            self.cpu.classify_section(section.id, view_section)?;
+        }
         let mut tokens = Vec::with_capacity(section.cell_count as usize);
         for id in section.cell_ids() {
             if self.cpu.contains(id) {
@@ -427,7 +511,7 @@ impl BrickHub {
     pub fn commit_generated_sections(
         &mut self,
         generated: impl IntoIterator<Item = GeneratedCell>,
-        _view_section: SectionId,
+        _view_section: IVec2,
         frame: u64,
     ) -> Vec<GeneratedCellResult> {
         let mut results = Vec::new();
@@ -451,13 +535,19 @@ impl BrickHub {
 
             // Use the ring pre-computed by the generation worker instead of
             // re-classifying under the mutex. `None` means the section was
-            // outside residency when generation started.
-            let Some(ring) = generated.ring() else {
-                results.push(GeneratedCellResult {
-                    id,
-                    status: GeneratedCellStatus::OutsideResidency,
-                });
-                continue;
+            // outside residency when generation started (ignored when external
+            // residency owns the wanted set).
+            let ring = if self.external_residency {
+                generated.ring().unwrap_or(0)
+            } else {
+                let Some(ring) = generated.ring() else {
+                    results.push(GeneratedCellResult {
+                        id,
+                        status: GeneratedCellStatus::OutsideResidency,
+                    });
+                    continue;
+                };
+                ring
             };
             if self.cell_key(id).is_some() {
                 results.push(GeneratedCellResult {
@@ -474,34 +564,40 @@ impl BrickHub {
                 continue;
             }
 
-            let status = match self
-                .cpu
-                .admit_section(section.id, ring, section.cell_count, frame)
-            {
-                cpu::residency::SectionResidencyDecision::Admit => GeneratedCellStatus::Committed,
-                cpu::residency::SectionResidencyDecision::EvictAndAdmit(evicted_id) => {
-                    let evicted = Section {
-                        id: evicted_id,
-                        y_base: 0,
-                        cell_count: SECTION_CELL_LAYERS,
-                    };
-                    if !self.unload_section(evicted) {
-                        self.cpu
-                            .restore_section_admission(section.id, ring, evicted_id, frame);
+            let status = if self.external_residency {
+                GeneratedCellStatus::Committed
+            } else {
+                match self
+                    .cpu
+                    .admit_section(section.id, ring, section.cell_count, frame)
+                {
+                    cpu::residency::SectionResidencyDecision::Admit => {
+                        GeneratedCellStatus::Committed
+                    }
+                    cpu::residency::SectionResidencyDecision::EvictAndAdmit(evicted_id) => {
+                        let evicted = Section {
+                            id: evicted_id,
+                            y_base: 0,
+                            cell_count: SECTION_CELL_LAYERS,
+                        };
+                        if !self.unload_section(evicted) {
+                            self.cpu
+                                .restore_section_admission(section.id, ring, evicted_id, frame);
+                            results.push(GeneratedCellResult {
+                                id,
+                                status: GeneratedCellStatus::EvictionPending,
+                            });
+                            continue;
+                        }
+                        GeneratedCellStatus::Committed
+                    }
+                    cpu::residency::SectionResidencyDecision::Reject => {
                         results.push(GeneratedCellResult {
                             id,
-                            status: GeneratedCellStatus::EvictionPending,
+                            status: GeneratedCellStatus::RejectedByResidency,
                         });
                         continue;
                     }
-                    GeneratedCellStatus::Committed
-                }
-                cpu::residency::SectionResidencyDecision::Reject => {
-                    results.push(GeneratedCellResult {
-                        id,
-                        status: GeneratedCellStatus::RejectedByResidency,
-                    });
-                    continue;
                 }
             };
 
@@ -515,7 +611,8 @@ impl BrickHub {
                 }
             }
             self.cpu.insert_cell(id, cell);
-            let density = self.density_enabled_for(id); self.gpu.admit_cell(id, ring, density);
+            let density = self.density_enabled_for(id);
+            self.gpu.admit_cell(id, ring, density);
             self.allocations_dirty = true;
             results.push(GeneratedCellResult { id, status });
         }
@@ -526,7 +623,7 @@ impl BrickHub {
     pub fn get_or_admit_section(
         &mut self,
         section: Section,
-        view_section: SectionId,
+        view_section: IVec2,
         frame: u64,
     ) -> Option<Vec<CellHandle>> {
         let ring = self.cpu.classify_section(section.id, view_section)?;
@@ -555,7 +652,8 @@ impl BrickHub {
             for id in section.cell_ids() {
                 self.cpu.finish_generation(id);
                 self.cpu.insert_cell(id, BrickHubCell::default());
-                let density = self.density_enabled_for(id); self.gpu.admit_cell(id, ring, density);
+                let density = self.density_enabled_for(id);
+                self.gpu.admit_cell(id, ring, density);
             }
             self.allocations_dirty = true;
         }
@@ -578,7 +676,7 @@ impl BrickHub {
 
     /// Starts eviction. Logical residency and new work stop immediately; GPU ranges remain
     /// allocated until `process_evictions` observes completion of all tracked submissions.
-    pub fn begin_evict(&mut self, id: CellID) -> Result<CellKey, BrickHubError> {
+    pub fn begin_evict(&mut self, id: IVec3) -> Result<CellKey, BrickHubError> {
         let ring = self
             .gpu
             .allocation(id)
@@ -619,7 +717,7 @@ impl BrickHub {
 
     /// Convenience wrapper: starts eviction and polls completion once. Returns `false` while
     /// submitted GPU work still references the cell.
-    pub fn unload_cell(&mut self, id: CellID) -> Result<bool, BrickHubError> {
+    pub fn unload_cell(&mut self, id: IVec3) -> Result<bool, BrickHubError> {
         let key = if let Some(key) = self
             .cpu
             .pending_eviction_keys()
@@ -644,7 +742,7 @@ impl BrickHub {
 
     /// Returns the current GPU ranges for a resident cell. Consumers should rebuild any
     /// dispatch metadata after compaction and stop using it once eviction begins.
-    pub fn gpu_allocation(&self, id: CellID) -> Option<CellAllocation> {
+    pub fn gpu_allocation(&self, id: IVec3) -> Option<CellAllocation> {
         self.cpu.cell_key(id)?;
         self.gpu.allocation(id)
     }
@@ -655,7 +753,7 @@ impl BrickHub {
     }
 
     /// Returns the current GPU allocation ranges for all resident cells.
-    pub fn gpu_cell_allocations(&self) -> Result<Vec<(CellID, CellAllocation)>, BrickHubError> {
+    pub fn gpu_cell_allocations(&self) -> Result<Vec<(IVec3, CellAllocation)>, BrickHubError> {
         self.cpu
             .resident_cell_ids()?
             .into_iter()
@@ -672,7 +770,7 @@ impl BrickHub {
         self.cpu.set_look_at(look_at);
     }
 
-    pub fn cell_key(&self, id: CellID) -> Option<CellKey> {
+    pub fn cell_key(&self, id: IVec3) -> Option<CellKey> {
         self.cpu.cell_key(id)
     }
 
@@ -681,8 +779,8 @@ impl BrickHub {
     /// The callback receives cell-local corner coordinates (`0..=64` per axis).
     pub fn edit_cell(
         &mut self,
-        id: CellID,
-        view_cell: CellID,
+        id: IVec3,
+        view_cell: IVec3,
         edit: impl FnOnce(&mut DensityField),
         material: MaterialID,
         options: DensityClassifyOptions,
@@ -773,10 +871,64 @@ impl BrickHub {
 }
 
 #[cfg(test)]
+mod coordinate_tests {
+    use super::flip_y;
+
+    #[test]
+    fn flip_y_reflects_coordinates_and_is_its_own_inverse() {
+        for height in [1, 8, 64] {
+            for y in 0..height {
+                let flipped = flip_y(y, height);
+                assert_eq!(flipped, height - 1 - y);
+                assert_eq!(flip_y(flipped, height), y);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod edit_tests {
     use super::*;
     use crate::sources::{CellHeightfield, ComposeOp, DensityComposer};
-    use bevy_math::{IVec3, UVec3};
+    use bevy_math::{IVec2, IVec3, UVec3};
+
+    #[test]
+    fn external_residency_does_not_auto_evict_when_ring_overflows() {
+        let mut hub = BrickHub::new();
+        hub.set_external_residency(true);
+        let view = IVec2::ZERO;
+        // More than ring 0's 49-section budget, plus a section outside CLIPMAP_RINGS.
+        let mut sections: Vec<IVec2> = (-4..=4)
+            .flat_map(|dx| (-4..=4).map(move |dz| IVec2::new(dx, dz)))
+            .collect();
+        sections.push(IVec2::new(30, 0));
+
+        for section_id in &sections {
+            let generation = hub
+                .begin_section_generation(Section::new(*section_id), view, 0)
+                .expect("generation starts");
+            let ring = crate::cpu::residency::classify_section(*section_id, view, None);
+            let res = hub.commit_generated_sections(
+                [GeneratedCell::new(
+                    generation.primary_token(),
+                    BrickHubCell::default(),
+                    ring,
+                )],
+                view,
+                0,
+            );
+            assert_eq!(res[0].status, GeneratedCellStatus::Committed);
+        }
+
+        // Every committed section must still be resident (none silently evicted).
+        for section_id in &sections {
+            assert!(
+                hub.cell_key(Section::new(*section_id).primary_cell())
+                    .is_some(),
+                "section {section_id:?} was unexpectedly evicted"
+            );
+        }
+    }
 
     #[test]
     fn edit_cell_reclassifies_density_after_a_post_hoc_edit() {

@@ -1,16 +1,17 @@
 pub(crate) mod density;
 pub(crate) mod index;
 pub(crate) mod map;
+mod map_inner;
 pub(crate) mod material;
 pub mod residency;
 
-use bevy_math::Vec3;
 use crate::cell::{CellHandle, CellSlot};
-use crate::consts::{CellID, MaterialID};
+use crate::consts::MaterialID;
 use crate::{BrickHubCell, CellKey, GenerationToken};
+use bevy_math::{IVec2, IVec3, Vec3};
 use residency::{
-    ResidencyDecision, ResidencyManager, Section, SectionId, SectionResidencyDecision,
-    classify_ring, classify_section,
+    ResidencyDecision, ResidencyManager, Section, SectionResidencyDecision, classify_ring,
+    classify_section, section_of_cell,
 };
 use std::{
     collections::HashMap,
@@ -133,7 +134,7 @@ pub(crate) struct UploadRange {
 }
 
 pub(crate) struct CellUploadSnapshot {
-    pub(crate) id: CellID,
+    pub(crate) id: IVec3,
     pub(crate) key: CellKey,
     pub(crate) ranges: Vec<UploadRange>,
 }
@@ -141,14 +142,16 @@ pub(crate) struct CellUploadSnapshot {
 /// Owns CPU cell state, generation tickets, and logical residency.
 #[derive(Default)]
 pub(crate) struct CellStore {
-    cells: HashMap<CellID, Arc<Mutex<CellSlot>>>,
+    cells: HashMap<IVec3, Arc<Mutex<CellSlot>>>,
     residency: ResidencyManager,
-    generation_epochs: HashMap<CellID, u64>,
+
+    generation_epochs: HashMap<IVec3, u64>,
     next_generation_epoch: u64,
     next_cell_generation: u64,
+
     pending_evictions: HashMap<CellKey, u8>,
     dirty: Arc<AtomicBool>,
-    /// World-space point the camera is looking at; gates outer-ring cells.
+
     look_at: Option<Vec3>,
 }
 
@@ -162,11 +165,11 @@ impl CellStore {
         self.dirty.store(true, Ordering::Release);
     }
 
-    pub(crate) fn get_slot(&self, id: CellID) -> Option<Arc<Mutex<CellSlot>>> {
+    pub(crate) fn get_slot(&self, id: IVec3) -> Option<Arc<Mutex<CellSlot>>> {
         self.cells.get(&id).cloned()
     }
 
-    pub(crate) fn resident_cell_ids(&self) -> Result<Vec<CellID>, crate::BrickHubError> {
+    pub(crate) fn resident_cell_ids(&self) -> Result<Vec<IVec3>, crate::BrickHubError> {
         let mut ids = Vec::new();
         for (&id, slot) in &self.cells {
             let state = slot
@@ -182,8 +185,10 @@ impl CellStore {
 
     pub(crate) fn used_material_ids(&self) -> Result<Vec<MaterialID>, crate::BrickHubError> {
         let mut ids = std::collections::BTreeSet::new();
+
         for id in self.resident_cell_ids()? {
             let slot = self.cells.get(&id).expect("resident cell remains in store");
+
             let mut state = slot
                 .lock()
                 .map_err(|_| crate::BrickHubError::CellPoisoned(id))?;
@@ -192,11 +197,11 @@ impl CellStore {
         Ok(ids.into_iter().collect())
     }
 
-    pub(crate) fn classify_ring(&self, id: CellID, view: CellID) -> Option<u8> {
+    pub(crate) fn classify_ring(&self, id: IVec3, view: IVec3) -> Option<u8> {
         classify_ring(id, view, self.look_at)
     }
 
-    pub(crate) fn classify_section(&self, section: SectionId, view: SectionId) -> Option<u8> {
+    pub(crate) fn classify_section(&self, section: IVec2, view: IVec2) -> Option<u8> {
         classify_section(section, view, self.look_at)
     }
 
@@ -208,13 +213,13 @@ impl CellStore {
             .all(|&id| self.cell_key(id).is_some())
     }
 
-    pub(crate) fn touch_section(&mut self, section: SectionId, ring: u8, frame: u64) {
+    pub(crate) fn touch_section(&mut self, section: IVec2, ring: u8, frame: u64) {
         self.residency.touch_section(section, ring, frame);
     }
 
     pub(crate) fn admit_section(
         &mut self,
-        section: SectionId,
+        section: IVec2,
         ring: u8,
         cell_count: u8,
         frame: u64,
@@ -225,9 +230,9 @@ impl CellStore {
 
     pub(crate) fn restore_section_admission(
         &mut self,
-        section: SectionId,
+        section: IVec2,
         ring: u8,
-        evicted: SectionId,
+        evicted: IVec2,
         frame: u64,
     ) {
         self.residency.remove_section(section, ring);
@@ -238,11 +243,11 @@ impl CellStore {
         self.look_at = look_at;
     }
 
-    pub(crate) fn contains(&self, id: CellID) -> bool {
+    pub(crate) fn contains(&self, id: IVec3) -> bool {
         self.cells.contains_key(&id)
     }
 
-    pub(crate) fn cell_key(&self, id: CellID) -> Option<CellKey> {
+    pub(crate) fn cell_key(&self, id: IVec3) -> Option<CellKey> {
         let slot = self.cells.get(&id)?;
         let state = slot.lock().ok()?;
         state.get_resident().then(|| state.key())
@@ -255,6 +260,7 @@ impl CellStore {
                 first_error.get_or_insert(crate::BrickHubError::MissingCell(key.id));
                 continue;
             };
+
             let state = match slot.lock() {
                 Ok(state) => state,
                 Err(_) => {
@@ -262,6 +268,7 @@ impl CellStore {
                     continue;
                 }
             };
+
             if state.key() != key {
                 first_error.get_or_insert(crate::BrickHubError::MissingCell(key.id));
             } else if !state.get_resident() {
@@ -271,45 +278,48 @@ impl CellStore {
         first_error.map_or(Ok(()), Err)
     }
 
-    pub(crate) fn cell_handle(&self, id: CellID) -> Option<CellHandle> {
+    pub(crate) fn cell_handle(&self, id: IVec3) -> Option<CellHandle> {
         let slot = self.cells.get(&id)?.clone();
         let state = slot.lock().ok()?;
+
         if !state.get_resident() {
             return None;
         }
+
         let key = state.key();
         drop(state);
         Some(CellHandle::new(key, slot, self.dirty.clone()))
     }
 
-    pub(crate) fn touch(&mut self, id: CellID, ring: u8, frame: u64) {
+    pub(crate) fn touch(&mut self, id: IVec3, ring: u8, frame: u64) {
         self.residency.touch(id, ring, frame);
     }
 
-    pub(crate) fn admit(&mut self, id: CellID, ring: u8, frame: u64) -> ResidencyDecision {
+    pub(crate) fn admit(&mut self, id: IVec3, ring: u8, frame: u64) -> ResidencyDecision {
         self.residency.admit(id, ring, frame)
     }
 
-    pub(crate) fn restore_admission(&mut self, id: CellID, ring: u8, evicted: CellID, frame: u64) {
+    pub(crate) fn restore_admission(&mut self, id: IVec3, ring: u8, evicted: IVec3, frame: u64) {
         self.residency.remove(id, ring);
         self.residency.touch(evicted, ring, frame);
     }
 
-    pub(crate) fn begin_generation(&mut self, id: CellID, view: CellID) -> Option<GenerationToken> {
+    pub(crate) fn begin_generation(&mut self, id: IVec3, view: IVec3) -> Option<GenerationToken> {
         self.classify_ring(id, view)?;
         self.begin_generation_unchecked(id)
     }
 
-    /// Section generation has already been classified in 2D; do not re-run the
-    /// 3D cell cone rule (its Y component would disagree with section LOD).
-    pub(crate) fn begin_generation_unchecked(&mut self, id: CellID) -> Option<GenerationToken> {
+    /// Section generation has already been classified in 2D; do not re-run the 3D cell cone rule.
+    pub(crate) fn begin_generation_unchecked(&mut self, id: IVec3) -> Option<GenerationToken> {
         if self.cells.contains_key(&id) {
             return None;
         }
+
         self.next_generation_epoch = self
             .next_generation_epoch
             .checked_add(1)
             .expect("generation epoch exhausted");
+
         let token = GenerationToken::new(id, self.next_generation_epoch);
         self.generation_epochs.insert(id, token.epoch());
         Some(token)
@@ -328,19 +338,16 @@ impl CellStore {
         self.generation_epochs.get(&token.id()) == Some(&token.epoch())
     }
 
-    /// True while a generation job for this cell is still in flight. Callers
-    /// planning new work must check this before starting another job for the
-    /// same cell: `begin_generation_unchecked` supersedes (and therefore makes
-    /// stale) any older token.
-    pub(crate) fn has_pending_generation(&self, id: CellID) -> bool {
+    /// True while a generation job for this cell is still in flight.
+    pub(crate) fn has_pending_generation(&self, id: IVec3) -> bool {
         self.generation_epochs.contains_key(&id)
     }
 
-    pub(crate) fn finish_generation(&mut self, id: CellID) {
+    pub(crate) fn finish_generation(&mut self, id: IVec3) {
         self.generation_epochs.remove(&id);
     }
 
-    pub(crate) fn has_pending_eviction(&self, id: CellID) -> bool {
+    pub(crate) fn has_pending_eviction(&self, id: IVec3) -> bool {
         self.pending_evictions.keys().any(|key| key.id == id)
     }
 
@@ -360,18 +367,20 @@ impl CellStore {
         {
             self.cells.remove(&key.id);
         }
+
         self.pending_evictions.remove(&key);
     }
 
     pub(crate) fn begin_evict(
         &mut self,
-        id: CellID,
+        id: IVec3,
         ring: u8,
     ) -> Result<CellKey, crate::BrickHubError> {
         self.generation_epochs.remove(&id);
         let Some(slot) = self.cells.get(&id) else {
             return Err(crate::BrickHubError::MissingCell(id));
         };
+
         let key = match slot.lock() {
             Ok(mut slot) => {
                 slot.begin_eviction();
@@ -383,20 +392,24 @@ impl CellStore {
                 slot.key()
             }
         };
+
         self.residency.remove(id, ring);
+        self.residency.remove_section(section_of_cell(id), ring);
         self.pending_evictions.insert(key, ring);
         Ok(key)
     }
 
-    pub(crate) fn insert_cell(&mut self, id: CellID, cell: BrickHubCell) -> CellKey {
+    pub(crate) fn insert_cell(&mut self, id: IVec3, cell: BrickHubCell) -> CellKey {
         self.next_cell_generation = self
             .next_cell_generation
             .checked_add(1)
             .expect("cell generation exhausted");
+
         let key = CellKey {
             id,
             generation: self.next_cell_generation,
         };
+
         self.cells
             .insert(id, Arc::new(Mutex::new(CellSlot::new(key, true, cell))));
         self.dirty.store(true, Ordering::Release);
@@ -407,6 +420,7 @@ impl CellStore {
         if !self.dirty.load(Ordering::Acquire) {
             return Ok(Vec::new());
         }
+
         let mut snapshots = Vec::new();
         for (&id, slot) in &self.cells {
             let mut state = match slot.lock() {
@@ -417,9 +431,11 @@ impl CellStore {
                     return Err(crate::BrickHubError::CellPoisoned(id));
                 }
             };
+
             if !state.get_resident() {
                 continue;
             }
+
             let mut ranges = Vec::with_capacity(4);
             for storage in [
                 StorageType::Brick,
@@ -430,6 +446,7 @@ impl CellStore {
                 let Some((from, to)) = state.cell().delta().take(storage) else {
                     continue;
                 };
+
                 ranges.push(UploadRange {
                     storage,
                     from,
@@ -458,6 +475,7 @@ impl CellStore {
             let Some(slot) = self.cells.get(&snapshot.id) else {
                 continue;
             };
+
             let mut state = match slot.lock() {
                 Ok(state) => state,
                 Err(poisoned) => {
@@ -466,9 +484,11 @@ impl CellStore {
                     return Err(crate::BrickHubError::CellPoisoned(snapshot.id));
                 }
             };
+
             if !state.get_resident() || state.key() != snapshot.key {
                 continue;
             }
+
             for range in &snapshot.ranges {
                 state
                     .cell()

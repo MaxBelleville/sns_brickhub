@@ -13,10 +13,6 @@ impl MaterialAllocator {
     pub fn new(capacity: usize) -> Self {
         Self {
             material_bucket: vec![0; capacity],
-            // Block 0 is reserved: a `VoxelKind` start index of 0 encodes to
-            // `RawIndex(0)`, which is indistinguishable from `UNSET_RAW_INDEX`,
-            // so a brick holding base 0 would look un-allocated forever (each
-            // subsequent insert would re-allocate and move its start index).
             next_bucket_index: VOXELS_PER_BRICK,
         }
     }

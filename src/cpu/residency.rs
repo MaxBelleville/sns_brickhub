@@ -1,4 +1,4 @@
-use crate::consts::{CellID, CELL_SIZE};
+use crate::consts::CELL_SIZE;
 use bevy_math::*;
 use lru::LruCache;
 use std::{collections::HashMap, num::NonZeroUsize};
@@ -12,32 +12,26 @@ pub struct ClipmapRing {
 
 pub struct ResidencyManager {
     budgets: HashMap<u8, usize>, // ring → max allowed (in cells)
-    lru_per_ring: HashMap<u8, LruCache<CellID, u64>>,
+    lru_per_ring: HashMap<u8, LruCache<IVec3, u64>>,
     /// Section LRU, keyed by x/z column. A section occupies the same ring budget
     /// as the cells it owns, so a one-layer section behaves exactly like a cell.
-    section_lru_per_ring: HashMap<u8, LruCache<SectionId, u64>>,
+    section_lru_per_ring: HashMap<u8, LruCache<IVec2, u64>>,
 }
+
 impl Default for ResidencyManager {
     fn default() -> Self {
         let mut budgets = HashMap::new();
 
-        // Each ring's LRU budget covers only its annulus (the disc between its
-        // radius and the next inner ring's), not the whole disc: a section's
-        // ring is its Chebyshev distance band, so the annulus is exactly the
-        // number of sections that can classify into that ring. Full-disc
-        // budgets let the caches overfill without bound (79507 one-layer
-        // sections for the outer ring alone), which grew the GPU buffers past
-        // VRAM during movement. Budgets are in cells; sections consume one
-        // cell per layer.
-        let mut inner_radius = 0i32;
+        let mut inner_radius = -1i32;
         for ring in CLIPMAP_RINGS {
             let side = 2 * ring.radius_cells as i64 + 1;
-            let inner_side = 2 * inner_radius as i64 + 1;
+            let inner_side = if inner_radius < 0 {
+                0
+            } else {
+                2 * inner_radius as i64 + 1
+            };
             let annulus_sections = (side * side - inner_side * inner_side) as usize;
-            budgets.insert(
-                ring.level,
-                annulus_sections * SECTION_CELL_LAYERS as usize,
-            );
+            budgets.insert(ring.level, annulus_sections * SECTION_CELL_LAYERS as usize);
             inner_radius = inner_radius.max(ring.radius_cells);
         }
 
@@ -52,19 +46,19 @@ impl Default for ResidencyManager {
 #[derive(Clone, Copy)]
 pub enum ResidencyDecision {
     Admit,
-    EvictAndAdmit(CellID),
+    EvictAndAdmit(IVec3),
     Reject,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SectionResidencyDecision {
     Admit,
-    EvictAndAdmit(SectionId),
+    EvictAndAdmit(IVec2),
     Reject,
 }
 
 impl ResidencyManager {
-    pub fn admit(&mut self, id: CellID, ring: u8, frame: u64) -> ResidencyDecision {
+    pub fn admit(&mut self, id: IVec3, ring: u8, frame: u64) -> ResidencyDecision {
         let budget = self.budgets[&ring];
         let default = LruCache::new(NonZeroUsize::new(budget).unwrap());
         let lru = self.lru_per_ring.entry(ring).or_insert(default);
@@ -81,21 +75,18 @@ impl ResidencyManager {
         ResidencyDecision::Admit
     }
 
-    pub fn touch(&mut self, id: CellID, ring: u8, frame: u64) {
+    pub fn touch(&mut self, id: IVec3, ring: u8, frame: u64) {
         if let Some(lru) = self.lru_per_ring.get_mut(&ring) {
             lru.push(id, frame);
         }
     }
 
-    pub fn remove(&mut self, id: CellID, ring: u8) {
+    pub fn remove(&mut self, id: IVec3, ring: u8) {
         if let Some(lru) = self.lru_per_ring.get_mut(&ring) {
             lru.pop_entry(&id);
         }
     }
 
-    /// Ring budget measured in sections (cells divided by the section's layer
-    /// count). `cell_count` comes from the section being admitted, so stacked
-    /// sections consume proportionally more of the ring's cell budget.
     fn section_budget(&self, ring: u8, cell_count: u8) -> usize {
         self.budgets
             .get(&ring)
@@ -107,7 +98,7 @@ impl ResidencyManager {
 
     pub fn admit_section(
         &mut self,
-        id: SectionId,
+        id: IVec2,
         ring: u8,
         cell_count: u8,
         frame: u64,
@@ -115,6 +106,7 @@ impl ResidencyManager {
         let budget = self.section_budget(ring, cell_count);
         let default = LruCache::new(NonZeroUsize::new(budget).unwrap());
         let lru = self.section_lru_per_ring.entry(ring).or_insert(default);
+
         if lru.len() >= budget {
             if let Some((evict_id, _)) = lru.pop_lru() {
                 lru.push(id, frame);
@@ -122,17 +114,18 @@ impl ResidencyManager {
             }
             return SectionResidencyDecision::Reject;
         }
+
         lru.push(id, frame);
         SectionResidencyDecision::Admit
     }
 
-    pub fn touch_section(&mut self, id: SectionId, ring: u8, frame: u64) {
+    pub fn touch_section(&mut self, id: IVec2, ring: u8, frame: u64) {
         if let Some(lru) = self.section_lru_per_ring.get_mut(&ring) {
             lru.push(id, frame);
         }
     }
 
-    pub fn remove_section(&mut self, id: SectionId, ring: u8) {
+    pub fn remove_section(&mut self, id: IVec2, ring: u8) {
         if let Some(lru) = self.section_lru_per_ring.get_mut(&ring) {
             lru.pop_entry(&id);
         }
@@ -169,11 +162,6 @@ impl ResidencyManager {
     }
 }
 
-// Seven rings at 3-cell steps. The closer spacing narrows the jump between
-// neighbouring LODs; the heightmap renderer takes over at radius 18/21 (or
-// 15/18 when view-cone culling is enabled). Earlier schedules were
-// 4 / 8 / 12 / 16 / 20 and 3 / 6 / 9 / 12 / 15; keep this array and consts.wesl
-// in sync (the parity test in the renderer checks both).
 pub const CLIPMAP_RINGS: &[ClipmapRing] = &[
     ClipmapRing {
         level: 0,
@@ -212,35 +200,23 @@ pub const CLIPMAP_RINGS: &[ClipmapRing] = &[
     },
 ];
 
-/// A vertical section is an x/z column of 3D cells. The demo currently uses a
-/// single y=0 layer, but the helpers below carry an explicit layer index so a
-/// section can later own several stacked cells without changing callers.
-pub type SectionID = IVec2;
-
-/// CamelCase alias matching the renderer-facing API name.
-pub type SectionId = SectionID;
-
-/// Number of 3D cells stacked in one section. Fixed at one for the y=0 demo
-/// slab; `section_cell` already accepts the layer index.
 pub const SECTION_CELL_LAYERS: u8 = 1;
 
-/// One vertical column of 3D cells. `y_base` and `cell_count` are kept explicit
-/// so a section can later own more than the single y=0 layer without changing
-/// residency or LOD call sites.
+/// One vertical column of 3D cells. `y_base` and `cell_count` are kept explicit so can own more then one y=0 layer
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Section {
-    pub id: SectionId,
+    pub id: IVec2,
     pub y_base: i32,
     pub cell_count: u8,
 }
 
 impl Section {
-    pub fn new(id: SectionId) -> Self {
+    pub fn new(id: IVec2) -> Self {
         Self::with_layers(id, 0, SECTION_CELL_LAYERS)
     }
 
     /// A section with an explicit vertical extent (number of stacked cells).
-    pub fn with_layers(id: SectionId, y_base: i32, cell_count: u8) -> Self {
+    pub fn with_layers(id: IVec2, y_base: i32, cell_count: u8) -> Self {
         Self {
             id,
             y_base,
@@ -249,42 +225,34 @@ impl Section {
     }
 
     /// All 3D cells owned by this column (bottom to top).
-    pub fn cell_ids(&self) -> Vec<CellID> {
+    pub fn cell_ids(&self) -> Vec<IVec3> {
         (0..self.cell_count)
             .map(|layer| IVec3::new(self.id.x, self.y_base + layer as i32, self.id.y))
             .collect()
     }
 
-    pub fn primary_cell(&self) -> CellID {
+    pub fn primary_cell(&self) -> IVec3 {
         IVec3::new(self.id.x, self.y_base, self.id.y)
     }
 }
 
 /// The 3D cell at `layer` inside a section (layer 0 is the y=0 cell).
-pub fn section_cell(section: SectionID, layer: u8) -> CellID {
+pub fn section_cell(section: IVec2, layer: u8) -> IVec3 {
     IVec3::new(section.x, layer as i32, section.y)
 }
 
 /// The section containing a 3D cell. Y is deliberately discarded: LOD and
 /// residency are independent of altitude.
-pub fn section_of_cell(cell: CellID) -> SectionID {
+pub fn section_of_cell(cell: IVec3) -> IVec2 {
     IVec2::new(cell.x, cell.z)
 }
 
-/// Classify a section into a clipmap ring. Mirrors `classify_ring` but measures
-/// Chebyshev distance in x/z only, so climbing changes no distant LOD. The
-/// section's vertical extent is handled by `SECTION_CELL_LAYERS`, not here.
-pub fn classify_section(
-    section: SectionID,
-    view_section: SectionID,
-    look_at: Option<Vec3>,
-) -> Option<u8> {
+/// Classify a section into a clipmap ring. Mirrors `classify_ring` but measures Chebyshev distance in x/z only,
+pub fn classify_section(section: IVec2, view_section: IVec2, look_at: Option<Vec3>) -> Option<u8> {
     let delta = (section - view_section).abs();
     let dist = delta.x.max(delta.y); // IVec2.y is world z
 
-    let ring = CLIPMAP_RINGS
-        .iter()
-        .find(|r| dist <= r.radius_cells)?;
+    let ring = CLIPMAP_RINGS.iter().find(|r| dist <= r.radius_cells)?;
 
     // Inner rings (dist <= 12, lod <= 3): full area, no cone gating.
     if dist <= 12 {
@@ -296,14 +264,13 @@ pub fn classify_section(
     let cell_size = CELL_SIZE as f32;
     let cam = (view_section.as_vec2() + Vec2::splat(0.5)) * cell_size;
     let center = (section.as_vec2() + Vec2::splat(0.5)) * cell_size;
-    // Horizontal look direction only: climbing or pitching must not change
-    // which x/z sections are resident or what LOD they get. A straight-down
-    // look has no horizontal direction, so skip cone gating entirely.
+
     let forward = Vec2::new(look_at.x, look_at.z) - cam;
     let forward = forward.normalize_or_zero();
     if forward.length_squared() < 0.5 {
         return Some(ring.level);
     }
+
     let dir = center - cam;
     let along = dir.dot(forward);
     if along < 0.0 {
@@ -312,24 +279,19 @@ pub fn classify_section(
     let along = along.max(0.01);
     let perp = (dir - forward * along).length();
     let cell_radius = cell_size * 0.5 * 3.0_f32.sqrt();
+
     if perp > 1.732 * along + cell_radius * 2.0 {
         return None;
     }
     Some(ring.level)
 }
 
-/// Classify a cell into a clipmap ring. When `look_at` (world-space point the
-/// camera is looking at) is `Some`, outer rings (dist > 12, i.e. lod >= 4)
-/// are gated by a view cone so cells behind/outside the view
-/// are excluded entirely — avoiding the unload-on-rotation problem of hard
-/// frustum culling. Inner rings stay a full cube.
+/// Classify a cell into a clipmap ring.
 pub fn classify_ring(cell: IVec3, view_cell: IVec3, look_at: Option<Vec3>) -> Option<u8> {
     let delta = (cell - view_cell).abs();
     let dist = delta.x.max(delta.y).max(delta.z);
 
-    let ring = CLIPMAP_RINGS
-        .iter()
-        .find(|r| dist <= r.radius_cells)?;
+    let ring = CLIPMAP_RINGS.iter().find(|r| dist <= r.radius_cells)?;
 
     // Inner rings (dist <= 12, lod <= 3): full cube, no cone gating.
     if dist <= 12 {
@@ -353,6 +315,7 @@ pub fn classify_ring(cell: IVec3, view_cell: IVec3, look_at: Option<Vec3>) -> Op
     }
     let along = along.max(0.01);
     let perp = (dir - forward * along).length();
+
     // Generous cone (~60 deg half-angle) plus a cell-radius margin.
     let cell_radius = cell_size * 0.5 * 3.0_f32.sqrt();
     if perp > 1.732 * along + cell_radius * 2.0 {
@@ -364,6 +327,12 @@ pub fn classify_ring(cell: IVec3, view_cell: IVec3, look_at: Option<Vec3>) -> Op
 #[cfg(test)]
 mod section_tests {
     use super::*;
+
+    #[test]
+    fn ring_0_budget_covers_full_center_square() {
+        let manager = ResidencyManager::default();
+        assert_eq!(manager.section_budget(0, 1), 7 * 7);
+    }
 
     #[test]
     fn stacked_sections_consume_more_ring_budget() {
@@ -431,7 +400,11 @@ mod section_tests {
             IVec2::new(23, -19),
         ] {
             let expected = classify_ring(section_cell(section, 0), view_cell, None);
-            assert_eq!(classify_section(section, view, None), expected, "{section:?}");
+            assert_eq!(
+                classify_section(section, view, None),
+                expected,
+                "{section:?}"
+            );
             // Sections never vary with Y; the old 3D rule could.
             let elevated = classify_ring(IVec3::new(section.x, 2, section.y), view_cell, None);
             assert_eq!(classify_section(section, view, None), expected);

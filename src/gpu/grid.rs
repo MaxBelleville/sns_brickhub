@@ -21,7 +21,7 @@ pub struct CellGridBounds {
 }
 
 impl CellGridBounds {
-    pub fn new(allocations: &[(CellID, CellAllocation)]) -> Result<Self, CellGridError> {
+    pub fn new(allocations: &[(IVec3, CellAllocation)]) -> Result<Self, CellGridError> {
         let Some((first, _)) = allocations.first() else {
             return Ok(Self {
                 origin: IVec3::ZERO,
@@ -64,27 +64,33 @@ impl CellGridBounds {
         self.grid_entries
     }
 
-    pub fn grid_index(&self, id: CellID) -> Result<usize, CellGridError> {
+    pub fn grid_index(&self, id: IVec3) -> Result<usize, CellGridError> {
         let local = [
             cell_local(self.origin.x, id.x)?,
             cell_local(self.origin.y, id.y)?,
             cell_local(self.origin.z, id.z)?,
         ];
+
         let (dx, dy, _dz) = (self.dimensions[0], self.dimensions[1], self.dimensions[2]);
         if local[0] >= dx || local[1] >= dy || local[2] >= _dz {
             return Err(CellGridError::CellOutOfGrid);
         }
+
         let z_stride = dx.checked_mul(dy).ok_or(CellGridError::InvalidBounds)?;
+
         let y_term = local[1]
             .checked_mul(dx)
             .ok_or(CellGridError::InvalidBounds)?;
+
         let z_term = local[2]
             .checked_mul(z_stride)
             .ok_or(CellGridError::InvalidBounds)?;
+
         let index = local[0]
             .checked_add(y_term)
             .and_then(|partial| partial.checked_add(z_term))
             .ok_or(CellGridError::InvalidBounds)?;
+
         (index < self.grid_entries)
             .then_some(index)
             .ok_or(CellGridError::CellOutOfGrid)
@@ -137,7 +143,7 @@ impl CellDescriptor {
         })
     }
 
-    pub fn descriptor_words(&self, id: CellID) -> [u32; CELL_DESCRIPTOR_WORDS] {
+    pub fn descriptor_words(&self, id: IVec3) -> [u32; CELL_DESCRIPTOR_WORDS] {
         let mut words = [0u32; CELL_DESCRIPTOR_WORDS];
         for (offset, coord) in [id.x, id.y, id.z].into_iter().enumerate() {
             words[CELL_DESCRIPTOR_ID_WORD + offset] = coord as u32;
@@ -159,13 +165,13 @@ fn word_value(value: usize) -> Result<u32, CellGridError> {
 pub struct CellGridTable {
     bounds: CellGridBounds,
     grid: Vec<u32>,
-    descriptors: Vec<(CellID, CellDescriptor)>,
+    descriptors: Vec<(IVec3, CellDescriptor)>,
 }
 
 impl CellGridTable {
     /// Builds a complete table from every resident cell's allocation.
     pub fn from_allocations(
-        allocations: &[(CellID, CellAllocation)],
+        allocations: &[(IVec3, CellAllocation)],
     ) -> Result<Self, CellGridError> {
         let bounds = CellGridBounds::new(allocations)?;
         let mut table = Self::new(bounds)?;
@@ -195,7 +201,7 @@ impl CellGridTable {
 
     pub fn insert_cell(
         &mut self,
-        id: CellID,
+        id: IVec3,
         descriptor: CellDescriptor,
     ) -> Result<(), CellGridError> {
         let descriptor_index = self
@@ -204,6 +210,7 @@ impl CellGridTable {
             .checked_add(1)
             .and_then(|index| u32::try_from(index).ok())
             .ok_or(CellGridError::TooManyCells)?;
+
         let grid_index = self.bounds.grid_index(id)?;
         self.grid[grid_index] = descriptor_index;
         self.descriptors.push((id, descriptor));
@@ -214,6 +221,7 @@ impl CellGridTable {
         let descriptor_offset = CELL_DENSITY_HEADER_WORD
             .checked_add(self.bounds.grid_entries())
             .ok_or(CellGridError::OffsetOverflow)?;
+
         let total_words = descriptor_offset
             .checked_add(
                 self.descriptors
@@ -226,19 +234,23 @@ impl CellGridTable {
         let mut words = vec![0u32; total_words];
         let count = word_value(self.descriptors.len())?;
         words[CELL_GRID_COUNT_WORD] = count;
+
         for (offset, coord) in self.bounds.origin.to_array().into_iter().enumerate() {
             words[CELL_ORIGIN_WORD + offset] = coord as u32;
         }
+
         for (offset, dimension) in self.bounds.dimensions().into_iter().enumerate() {
             words[CELL_DIMENSIONS_WORD + offset] =
                 word_value(dimension).map_err(|_| CellGridError::InvalidBounds)?;
         }
+
         words[CELL_OFFSET_WORD] =
             u32::try_from(descriptor_offset).map_err(|_| CellGridError::OffsetOverflow)?;
 
         for (index, entry) in self.grid.iter().enumerate() {
             words[CELL_DENSITY_HEADER_WORD + index] = *entry;
         }
+
         for (descriptor_index, (id, descriptor)) in self.descriptors.iter().enumerate() {
             let base = descriptor_offset + descriptor_index * CELL_DESCRIPTOR_WORDS;
             words[base..base + CELL_DESCRIPTOR_WORDS]
@@ -258,13 +270,13 @@ impl CellGridTable {
 }
 
 pub fn serialize_cell_allocations(
-    allocations: &[(CellID, CellAllocation)],
+    allocations: &[(IVec3, CellAllocation)],
 ) -> Result<Vec<u8>, CellGridError> {
     CellGridTable::from_allocations(allocations).and_then(|table| table.to_le_bytes())
 }
 
 pub fn serialize_cell_allocation(
-    id: CellID,
+    id: IVec3,
     allocation: &CellAllocation,
 ) -> Result<Vec<u8>, CellGridError> {
     let words = CellDescriptor::from_allocation(allocation)?.descriptor_words(id);

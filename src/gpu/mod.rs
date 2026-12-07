@@ -2,12 +2,13 @@ pub(crate) mod allocators;
 pub(crate) mod device;
 pub mod grid;
 pub(crate) mod scheduler;
-use crate::consts::{BRICKS_PER_BRICKMAP, MATERIALS_PER_WORD, CellID};
+use crate::consts::{BRICKS_PER_BRICKMAP, MATERIALS_PER_WORD};
 
 use crate::cpu::{CellUploadSnapshot, StorageType};
 
 use crate::{BrickHubError, CellKey, CellStore, CompactionFailure};
 use allocators::{CompactionReservation, DeviceAllocator};
+use bevy_math::IVec3;
 use device::Buffers;
 use scheduler::DeviceScheduler;
 use sns_helper::prelude::{GpuCompletion, GpuDevice, GpuError};
@@ -51,7 +52,7 @@ impl GpuStore {
         self.density_enabled
     }
 
-    pub(crate) fn admit_cell(&mut self, id: CellID, ring: u8, density_enabled: bool) {
+    pub(crate) fn admit_cell(&mut self, id: IVec3, ring: u8, density_enabled: bool) {
         self.allocator.admit_cell(id, ring, density_enabled);
     }
 
@@ -60,7 +61,7 @@ impl GpuStore {
             .reserve_cells(cells, density_cells.min(cells));
     }
 
-    pub(crate) fn allocation(&self, id: CellID) -> Option<allocators::CellAllocation> {
+    pub(crate) fn allocation(&self, id: IVec3) -> Option<allocators::CellAllocation> {
         self.allocator.get(id).copied()
     }
 
@@ -87,7 +88,7 @@ impl GpuStore {
         Ok(true)
     }
 
-    pub(crate) fn remove_cell(&mut self, id: CellID) {
+    pub(crate) fn remove_cell(&mut self, id: IVec3) {
         if let Some(allocation) = self.allocator.remove(id) {
             self.allocator.free_cell_allocation(allocation);
         }
@@ -98,9 +99,10 @@ impl GpuStore {
         self.buffers.ensure_capacity(
             gpu,
             self.allocator.brick_capacity(),
-            // The GPU materials buffer packs two 16-bit references per u32
-            // word, so the element-capacity reservation halves.
-            self.allocator.material_capacity().div_ceil(MATERIALS_PER_WORD),
+            // The GPU materials buffer packs two 16-bit references per u32 word, so the capacity reservation halves.
+            self.allocator
+                .material_capacity()
+                .div_ceil(MATERIALS_PER_WORD),
             self.allocator.index_capacity(),
             if self.density_enabled {
                 self.allocator.density_capacity()
@@ -123,10 +125,12 @@ impl GpuStore {
         let _span = tracing::info_span!("gpu_flush_snapshots", cells = snapshots.len()).entered();
         let mut first_error = None;
         let mut blocked_cells = HashSet::new();
+
         if let Err(failure) = self.run_compaction(cells, gpu) {
             first_error = Some(failure.error);
             blocked_cells = failure.uncertain_cells;
         }
+
         blocked_cells.extend(
             snapshots
                 .iter()
@@ -259,6 +263,7 @@ impl GpuStore {
             };
             self.scheduler.enqueue_migration_for_key(reservation, key);
         }
+
         if let Err(error) = self.scheduler.resolve_migrations() {
             let cleanup = self.allocator.cancel_compaction(&reservations);
             cleanup.map_err(|error| CompactionFailure::safe(BrickHubError::Allocation(error)))?;
@@ -266,6 +271,7 @@ impl GpuStore {
                 error,
             )));
         }
+
         match self.scheduler.submit_migrations(&self.buffers, gpu) {
             Ok(completions) => {
                 // Defer the commit until the GPU copies finish; poll across frames.
@@ -275,12 +281,14 @@ impl GpuStore {
                 });
                 Ok(())
             }
+
             Err(failure) => {
                 let uncertain_cells = if failure.destination_uncertain {
                     let result = self.allocator.quarantine_compaction(&reservations);
                     result.map_err(|error| {
                         CompactionFailure::safe(BrickHubError::Allocation(error))
                     })?;
+
                     reservations
                         .iter()
                         .map(|reservation| reservation.id())
@@ -290,6 +298,7 @@ impl GpuStore {
                     result.map_err(|error| {
                         CompactionFailure::safe(BrickHubError::Allocation(error))
                     })?;
+
                     HashSet::new()
                 };
                 return Err(CompactionFailure {
@@ -312,28 +321,15 @@ impl GpuStore {
             if !cells.is_resident_key(snapshot.key) {
                 return Err(BrickHubError::CellEvicting(snapshot.id));
             }
-            // Density is skipped when the consumer never samples it (blocky
-            // mode) OR when this particular cell has no GPU density range
-            // (heightmap-LOD sections via `set_no_density_sections`). Without
-            // the per-cell check, a no-density cell's dirty Density range
-            // would be written to `density_base = 0`, clobbering the first
-            // real cell's density and producing garbage terrain geometry. The
-            // CPU density field stays intact; it just isn't uploaded.
+            // Density is skipped when the consumer never samples it when this particular cell has no GPU density range
             snapshot.ranges.retain(|range| match range.storage {
-                StorageType::Density => {
-                    self.density_enabled && allocation.get_density_count() > 0
-                }
+                StorageType::Density => self.density_enabled && allocation.get_density_count() > 0,
                 _ => true,
             });
             for range in &mut snapshot.ranges {
                 let base = match range.storage {
                     StorageType::Brick => allocation.get_brick_base(),
-                    // Material destinations are word indices in the GPU
-                    // materials buffer (two packed 16-bit references per u32
-                    // word). Material reservations are whole-cell element
-                    // ranges with even bases, so the conversion is exact even
-                    // for odd single-voxel element offsets (the word upload
-                    // widens to word boundaries on the CPU side).
+                    // Material destinations are word indices in the GPU mat buffer (two packed 16-bit references per u32 word).
                     StorageType::Material => {
                         (allocation.get_material_base() + range.from) / MATERIALS_PER_WORD
                     }

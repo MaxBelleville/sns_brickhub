@@ -11,7 +11,7 @@ This document describes the implementation in `src/` and its concurrency boundar
 | `GpuStore` | `gpu/mod.rs` | Owns global buffers, device allocations, scheduling, uploads, compaction, and deferred GPU-use reclamation. |
 | `BrickHubCell` | `cell.rs` | Owns one `BrickMap` and its `CellDelta`; supports detached bulk construction and tracked edits. |
 | `BrickMap` | `map.rs` | Stores brick occupancy, per-voxel material bucket indices, brick-to-index mapping, brick status, and active-brick count. |
-| `DeviceAllocator` | `gpu/allocators.rs` | Maps `CellID` to `CellAllocation` and owns independent range allocators for bricks, materials, and indices. |
+| `DeviceAllocator` | `gpu/allocators.rs` | Maps `IVec3` to `CellAllocation` and owns independent range allocators for bricks, materials, and indices. |
 | `ResidencyManager` | `cpu/residency.rs` | Classifies clipmap rings and tracks a per-ring LRU with cell budgets. |
 | `DeviceScheduler` | `gpu/scheduler.rs` | Tracks GPU-use completion and submits uploads/copies on the coordinator thread. |
 | `Buffers` | `gpu/device.rs` | Holds the global GPU brick, material, and index buffers. |

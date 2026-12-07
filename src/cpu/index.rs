@@ -18,6 +18,7 @@ impl Default for IndexGrid {
         }
     }
 }
+
 impl IndexGrid {
     pub fn index(coord: UVec3) -> usize {
         let cell_size = BRICKMAP_SIZE as u32;
@@ -27,8 +28,10 @@ impl IndexGrid {
     fn fill_class_index(coord: UVec3) -> usize {
         BRICKS_PER_BRICKMAP + Self::index(coord) / 16
     }
+
     pub fn get(&self, coord: UVec3) -> Option<u32> {
         let v = self.indices[Self::index(coord)];
+
         if v == EMPTY_BRICK_INDEX {
             None
         } else {
@@ -36,11 +39,12 @@ impl IndexGrid {
         }
     }
 
-    pub fn set(&mut self, coord: UVec3, brick_index: u32) {
-        self.indices[Self::index(coord)] = brick_index
+    pub fn set(&mut self, coord: UVec3, brick_idx: u32) {
+        self.indices[Self::index(coord)] = brick_idx
             .checked_add(BRICK_INDEX_ENCODING_BIAS)
             .expect("brick index cannot use the empty sentinel");
     }
+
     pub fn clear(&mut self, coord: UVec3) {
         self.indices[Self::index(coord)] = EMPTY_BRICK_INDEX;
     }
@@ -85,6 +89,7 @@ impl IndexGrid {
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct RawIndex(pub u32);
+
 impl RawIndex {
     pub fn is_lod(&self) -> bool {
         self.0 & 0x8000_0000 != 0
@@ -118,6 +123,7 @@ pub struct StartIndex<K: IndexKind> {
     pub raw: RawIndex,
     _marker: PhantomData<K>,
 }
+
 impl<K: IndexKind> StartIndex<K> {
     pub fn new(value: u32) -> Self {
         debug_assert!(value & 0x8000_0000 == 0, "Index value too large!");

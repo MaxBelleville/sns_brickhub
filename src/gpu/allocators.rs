@@ -1,7 +1,7 @@
 use bevy_math::*;
 
 use crate::consts::{
-    BRICKS_PER_BRICKMAP, CellID, DENSITY_WORDS_PER_CELL, INDEX_WORDS_PER_CELL, VOXELS_PER_BRICK,
+    BRICKS_PER_BRICKMAP, DENSITY_WORDS_PER_CELL, INDEX_WORDS_PER_CELL, VOXELS_PER_BRICK,
 };
 
 use std::collections::HashMap;
@@ -12,17 +12,14 @@ pub struct DeviceAllocator {
     materials: RangeAllocator,
     indices: RangeAllocator,
     density: RangeAllocator,
-    allocations: HashMap<CellID, CellAllocation>,
-    pending_compactions: HashMap<CellID, PendingCompaction>,
+    allocations: HashMap<IVec3, CellAllocation>,
+    pending_compactions: HashMap<IVec3, PendingCompaction>,
     quarantined: Vec<CellAllocation>,
 }
 
 impl DeviceAllocator {
     pub fn admit_cell(&mut self, coord: IVec3, ring: u8, density_enabled: bool) -> &CellAllocation {
         self.allocations.entry(coord).or_insert_with(|| {
-            let brick_count = BRICKS_PER_BRICKMAP;
-            let material_count = BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK;
-            let index_count = INDEX_WORDS_PER_CELL;
             let density_count = if density_enabled {
                 DENSITY_WORDS_PER_CELL
             } else {
@@ -32,16 +29,19 @@ impl DeviceAllocator {
             // Allocate from free ranges or grow
             let brick_base = self
                 .bricks
-                .alloc(brick_count)
+                .alloc(BRICKS_PER_BRICKMAP)
                 .expect("brick allocation overflow");
+
             let material_base = self
                 .materials
-                .alloc(material_count)
+                .alloc(BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK)
                 .expect("material allocation overflow");
+
             let index_base = self
                 .indices
-                .alloc(index_count)
+                .alloc(INDEX_WORDS_PER_CELL)
                 .expect("index allocation overflow");
+
             let density_base = if density_enabled {
                 self.density
                     .alloc(density_count)
@@ -51,11 +51,11 @@ impl DeviceAllocator {
             };
             CellAllocation {
                 brick_base,
-                brick_count,
+                brick_count: BRICKS_PER_BRICKMAP,
                 material_base,
-                material_count,
+                material_count: BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK,
                 index_base,
-                index_count,
+                index_count: INDEX_WORDS_PER_CELL,
                 density_base,
                 density_count,
                 ring,
@@ -78,6 +78,7 @@ impl DeviceAllocator {
         let mut reservations: Vec<CompactionReservation> = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             let old = candidate.old_alloc;
+
             let brick_base = match self.bricks.alloc(old.brick_count) {
                 Ok(base) => base,
                 Err(error) => {
@@ -87,6 +88,7 @@ impl DeviceAllocator {
                     return Err(error);
                 }
             };
+
             let material_base = match self.materials.alloc(old.material_count) {
                 Ok(base) => base,
                 Err(error) => {
@@ -97,6 +99,7 @@ impl DeviceAllocator {
                     return Err(error);
                 }
             };
+
             let index_base = match self.indices.alloc(old.index_count) {
                 Ok(base) => base,
                 Err(error) => {
@@ -108,6 +111,7 @@ impl DeviceAllocator {
                     return Err(error);
                 }
             };
+
             let density_base = match self.density.alloc(old.density_count) {
                 Ok(base) => base,
                 Err(error) => {
@@ -120,6 +124,7 @@ impl DeviceAllocator {
                     return Err(error);
                 }
             };
+
             reservations.push(CompactionReservation {
                 id: candidate.id,
                 old,
@@ -136,6 +141,7 @@ impl DeviceAllocator {
                 },
             });
         }
+
         for reservation in &reservations {
             self.pending_compactions.insert(
                 reservation.id,
@@ -154,6 +160,7 @@ impl DeviceAllocator {
         reservations: &[CompactionReservation],
     ) -> Result<(), AllocationError> {
         self.validate_reservations(reservations, false)?;
+
         for reservation in reservations {
             self.pending_compactions.remove(&reservation.id);
             self.allocations.insert(reservation.id, reservation.new);
@@ -167,6 +174,7 @@ impl DeviceAllocator {
         reservations: &[CompactionReservation],
     ) -> Result<(), AllocationError> {
         self.validate_reservations(reservations, false)?;
+
         for reservation in reservations {
             self.pending_compactions.remove(&reservation.id);
             self.free_allocation(reservation.new);
@@ -179,6 +187,7 @@ impl DeviceAllocator {
         reservations: &[CompactionReservation],
     ) -> Result<(), AllocationError> {
         self.validate_reservations(reservations, true)?;
+
         for reservation in reservations {
             self.pending_compactions
                 .get_mut(&reservation.id)
@@ -197,6 +206,7 @@ impl DeviceAllocator {
             let Some(pending) = self.pending_compactions.get(&reservation.id) else {
                 return Err(AllocationError::MissingReservation(reservation.id));
             };
+
             if pending.old != reservation.old
                 || pending.new != reservation.new
                 || self.allocations.get(&reservation.id) != Some(&reservation.old)
@@ -211,10 +221,13 @@ impl DeviceAllocator {
     fn free_allocation(&mut self, allocation: CellAllocation) {
         self.bricks
             .free(allocation.brick_base, allocation.brick_count);
+
         self.materials
             .free(allocation.material_base, allocation.material_count);
+
         self.indices
             .free(allocation.index_base, allocation.index_count);
+
         if allocation.density_count > 0 {
             self.density
                 .free(allocation.density_base, allocation.density_count);
@@ -238,7 +251,7 @@ impl DeviceAllocator {
     }
 
     /// Remove a cell allocation and return it
-    pub fn remove(&mut self, id: CellID) -> Option<CellAllocation> {
+    pub fn remove(&mut self, id: IVec3) -> Option<CellAllocation> {
         if let Some(pending) = self.pending_compactions.get(&id).copied() {
             if !pending.quarantined {
                 self.pending_compactions.remove(&id);
@@ -261,22 +274,18 @@ impl DeviceAllocator {
     }
 
     /// Lookup a cell allocation
-    pub fn get(&self, id: CellID) -> Option<&CellAllocation> {
+    pub fn get(&self, id: IVec3) -> Option<&CellAllocation> {
         self.allocations.get(&id)
     }
 
-    /// Pre-advances every range allocator so `cells` cells (and `density_cells`
-    /// density-bearing cells) can be admitted without extending capacity.
-    /// Extending capacity is what forces `ensure_capacity` to grow (and
-    /// synchronously copy) the GPU buffers, so reserving up front keeps
-    /// steady-state admissions allocation-free. The reserved space is
-    /// immediately freed: admissions carve out of it normally and the freed
-    /// block merges with later frees as before.
+    /// Pre-advances every range allocator so cells and density cells can be admitted without extending capacity.
+
     pub fn reserve_cells(&mut self, cells: usize, density_cells: usize) {
         if cells == 0 {
             return;
         }
-        let mut reserve = |range: &mut RangeAllocator, per_cell: usize| {
+
+        let reserve = |range: &mut RangeAllocator, per_cell: usize| {
             if per_cell == 0 {
                 return;
             }
@@ -285,9 +294,11 @@ impl DeviceAllocator {
                 range.free(base, count);
             }
         };
+
         reserve(&mut self.bricks, BRICKS_PER_BRICKMAP);
         reserve(&mut self.materials, BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK);
         reserve(&mut self.indices, INDEX_WORDS_PER_CELL);
+
         if density_cells > 0 {
             let count = DENSITY_WORDS_PER_CELL.saturating_mul(density_cells);
             if let Ok(base) = self.density.alloc(count) {
@@ -296,7 +307,7 @@ impl DeviceAllocator {
         }
     }
 
-    pub fn is_gpu_quarantined(&self, id: CellID) -> bool {
+    pub fn is_gpu_quarantined(&self, id: IVec3) -> bool {
         self.pending_compactions
             .get(&id)
             .is_some_and(|pending| pending.quarantined)
@@ -433,19 +444,19 @@ impl CellAllocation {
 #[derive(Debug)]
 pub enum AllocationError {
     CapacityOverflow,
-    StaleCandidate(CellID),
-    MissingReservation(CellID),
-    StaleReservation(CellID),
+    StaleCandidate(IVec3),
+    MissingReservation(IVec3),
+    StaleReservation(IVec3),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CompactionReservation {
-    id: CellID,
+    id: IVec3,
     old: CellAllocation,
     new: CellAllocation,
 }
 impl CompactionReservation {
-    pub fn id(&self) -> CellID {
+    pub fn id(&self) -> IVec3 {
         self.id
     }
     pub fn old(&self) -> CellAllocation {
@@ -464,7 +475,7 @@ struct PendingCompaction {
 }
 
 pub struct CompactionCandidate {
-    id: CellID, // cell id
+    id: IVec3, // cell id
     old_alloc: CellAllocation,
 }
 impl CompactionCandidate {

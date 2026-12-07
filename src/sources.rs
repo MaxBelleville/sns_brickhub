@@ -3,7 +3,7 @@
 //! functions of world position (negative = inside); the shared lattice caches
 //! keep adjacent cells' border samples identical.
 
-use crate::consts::{CELL_SIZE, CellID};
+use crate::consts::CELL_SIZE;
 use bevy_math::{IVec2, IVec3, UVec3, Vec2, Vec3};
 use sns_helper::prelude::{Fbm2D, Fbm3D, NoiseSampler, NoiseSettings, SimdNoiseBackend};
 use std::collections::HashMap;
@@ -120,7 +120,7 @@ impl DensityComposer {
         density
     }
 
-    pub fn sample_cell(&self, cell_origin: CellID, corner: UVec3) -> f32 {
+    pub fn sample_cell(&self, cell_origin: IVec3, corner: UVec3) -> f32 {
         self.sample(
             (cell_origin * CELL_SIZE as i32).as_vec3()
                 + Vec3::new(corner.x as f32, corner.y as f32, corner.z as f32),
@@ -193,8 +193,9 @@ impl DensitySource for Heightfield {
 
 #[derive(Clone)]
 pub struct CellHeightfield {
+    #[allow(dead_code)]
     field: Heightfield,
-    origin: CellID,
+    origin: IVec3,
     side: usize,
     step: f32,
     heights: Vec<f32>,
@@ -203,7 +204,7 @@ pub struct CellHeightfield {
 }
 
 impl CellHeightfield {
-    pub fn new(field: Heightfield, origin: CellID) -> Self {
+    pub fn new(field: Heightfield, origin: IVec3) -> Self {
         let step_i = field.step.max(1.0) as usize;
         let side = CELL_SIZE / step_i + 1;
         let (base_x, base_z) = (
@@ -366,7 +367,8 @@ mod tests {
 
     #[test]
     fn density_is_world_space_across_cell_border() {
-        let composer = DensityComposer::new().with_source(base_heightfield(), ComposeOp::Union, 0.0);
+        let composer =
+            DensityComposer::new().with_source(base_heightfield(), ComposeOp::Union, 0.0);
         let left = composer.sample_cell(IVec3::ZERO, UVec3::new(CELL_SIZE as u32, 0, 0));
         let right = composer.sample_cell(IVec3::X, UVec3::ZERO);
         assert_eq!(left, right, "cell-border density must be identical");
@@ -374,7 +376,8 @@ mod tests {
 
     #[test]
     fn vertical_layers_sample_different_world_heights() {
-        let composer = DensityComposer::new().with_source(base_heightfield(), ComposeOp::Union, 0.0);
+        let composer =
+            DensityComposer::new().with_source(base_heightfield(), ComposeOp::Union, 0.0);
         let corner = UVec3::new(8, 0, 8);
         let low = composer.sample_cell(IVec3::ZERO, corner);
         let high = composer.sample_cell(IVec3::Y, corner);
@@ -385,9 +388,9 @@ mod tests {
     fn closure_sdf_subtraction_carves_a_cave() {
         let center = Vec3::new(96.0, 18.0, 96.0);
         let base = DensityComposer::new().with_source(base_heightfield(), ComposeOp::Union, 0.0);
-        let carved = base
-            .clone()
-            .with_source(move |p| sphere(p - center, 20.0), ComposeOp::Subtract, 2.0);
+        let carved =
+            base.clone()
+                .with_source(move |p| sphere(p - center, 20.0), ComposeOp::Subtract, 2.0);
         assert!(base.sample(center) < ISOLEVEL);
         assert!(carved.sample(center) > ISOLEVEL);
     }
@@ -403,7 +406,8 @@ mod tests {
 
     #[test]
     fn density_and_brick_counts_are_stable() {
-        let composer = DensityComposer::new().with_source(base_heightfield(), ComposeOp::Union, 0.0);
+        let composer =
+            DensityComposer::new().with_source(base_heightfield(), ComposeOp::Union, 0.0);
         let origin = IVec3::new(1, 0, 1);
         let a = build_cell(&composer, origin).snapshot();
         let b = build_cell(&composer, origin).snapshot();

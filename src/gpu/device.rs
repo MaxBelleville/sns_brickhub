@@ -65,10 +65,7 @@ impl Buffers {
             MIN_CELLS * (BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK / MATERIALS_PER_WORD);
         let index_min = MIN_CELLS * INDEX_WORDS_PER_CELL;
 
-        // Density buffer: pre-allocate a larger initial capacity to avoid
-        // mid-run growth spikes. The growth ladder (16M → 24M words) cost
-        // ~15ms in a single allocation. Starting larger trades VRAM for
-        // frame-time smoothness. Configurable via SNS_DENSITY_MIN_CELLS.
+        // Density buffer: pre-allocate a larger initial capacity to avoid mid-run growth spikes.
         let density_min_cells = if density_cap == 0 {
             0
         } else {
@@ -170,10 +167,8 @@ fn ensure_buffer<T>(
         transfer_dst: true,
     };
     let elem_bytes = std::mem::size_of::<T>();
-    // These buffers are bound whole (`as_entire_buffer_binding`) by the render
-    // passes, so they must stay under wgpu's `max_buffer_binding_size`
-    // (2 GiB - 4). Above that the buffer is created fine but every bind group
-    // using it fails validation.
+    // These buffers are bound whole entire_buffer by the render passes, so they must stay under wgpu's max_binding`
+
     const MAX_BIND_BYTES: usize = 2_147_483_644; // 2 GiB - 4
     let max_elements = MAX_BIND_BYTES / elem_bytes;
     if let Some(existing) = buffer {
@@ -183,10 +178,8 @@ fn ensure_buffer<T>(
         }
 
         let align_elems = 4 / gcd(4, elem_bytes as u32) as usize;
-        // 25% headroom: growth copies the whole buffer and waits on the GPU
-        // pipeline, so over-sizing slightly beats growing again soon after.
-        // Steady state should never reach this once capacity is pre-reserved
-        // via `reserve_gpu_capacity`.
+        // 25% headroom: growth copies the whole buffer and waits on the GPU pipeline, so over-sizing beats growing again soon after.
+
         let headroom = (old_cap / 4).max(4096);
         let new_cap = align_up(required.max(old_cap.saturating_add(headroom)), align_elems);
         if new_cap > max_elements {
@@ -232,10 +225,8 @@ fn ensure_buffer<T>(
         );
     } else {
         let align_elems = 4 / gcd(4, elem_bytes as u32) as usize;
-        // Same 25% headroom as the grow path. The old next-power-of-two
-        // rounding turned a 1.45 GB materials reservation into an exact 2 GiB
-        // allocation, which cannot be bound whole (`max_buffer_binding_size`
-        // is 2 GiB - 4) and wasted the difference in VRAM.
+        // Same 25% headroom as the grow path.
+
         let headroom = (required / 4).max(4096);
         let capacity = align_up(
             required
@@ -243,6 +234,7 @@ fn ensure_buffer<T>(
                 .ok_or(GpuError::CapacityOverflow)?,
             align_elems,
         );
+
         let capacity = capacity.min(max_elements);
         let _span = info_span!(
             "gpu_buffer_create",

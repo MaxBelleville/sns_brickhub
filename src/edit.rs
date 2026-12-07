@@ -5,7 +5,7 @@
 //! the caller's explicit choice.
 
 use crate::cell::BrickHubCell;
-use crate::consts::{CELL_SIZE, CellID, MaterialID};
+use crate::consts::{CELL_SIZE, MaterialID};
 use crate::cpu::density::{DensityClassifyOptions, DensityField};
 use bevy_math::{IVec3, UVec3, Vec3};
 
@@ -14,10 +14,10 @@ use bevy_math::{IVec3, UVec3, Vec3};
 /// into its dirty tracking and the batch report.
 pub trait Edit: Send + Sync {
     /// Cells the edit may cover. The hub skips the ones that are not resident.
-    fn covered_cells(&self) -> Vec<CellID>;
+    fn covered_cells(&self) -> Vec<IVec3>;
     /// Applies the edit to one cell. Returns `true` when the cell's contents
     /// changed (or at least its covered region overlapped, for region edits).
-    fn apply(&self, cell_id: CellID, cell: &mut BrickHubCell) -> bool;
+    fn apply(&self, cell_id: IVec3, cell: &mut BrickHubCell) -> bool;
 }
 
 /// Outcome of a [`crate::BrickHub::apply_edits`] batch. `touched` holds every
@@ -26,8 +26,8 @@ pub trait Edit: Send + Sync {
 /// through the normal pipeline and re-apply.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EditReport {
-    pub touched: Vec<CellID>,
-    pub missing: Vec<CellID>,
+    pub touched: Vec<IVec3>,
+    pub missing: Vec<IVec3>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -44,7 +44,7 @@ impl WorldEdit {
         }
     }
 
-    pub fn cells(&self) -> Vec<CellID> {
+    pub fn cells(&self) -> Vec<IVec3> {
         let size = CELL_SIZE as f32;
         let min_cell = (self.min / size).floor().as_ivec3();
         let max_cell = (self.max / size).floor().as_ivec3();
@@ -62,7 +62,7 @@ impl WorldEdit {
 
     /// Whether the box reaches any density corner of the cell, using the same
     /// clipping [`WorldEdit::apply_to_cell`] performs.
-    pub fn overlaps_cell(&self, cell_id: CellID) -> bool {
+    pub fn overlaps_cell(&self, cell_id: IVec3) -> bool {
         let origin = cell_id.as_vec3() * CELL_SIZE as f32;
         let last = Vec3::splat(CELL_SIZE as f32 - 1.0);
         let min_local = self.min - origin;
@@ -83,7 +83,7 @@ impl WorldEdit {
 
     pub fn apply_to_cell(
         &self,
-        cell_id: CellID,
+        cell_id: IVec3,
         density: &mut DensityField,
         mut edit: impl FnMut(UVec3, &mut DensityField),
     ) {
@@ -131,11 +131,11 @@ impl DensityEdit {
 }
 
 impl Edit for DensityEdit {
-    fn covered_cells(&self) -> Vec<CellID> {
+    fn covered_cells(&self) -> Vec<IVec3> {
         self.region.cells()
     }
 
-    fn apply(&self, cell_id: CellID, cell: &mut BrickHubCell) -> bool {
+    fn apply(&self, cell_id: IVec3, cell: &mut BrickHubCell) -> bool {
         if !self.region.overlaps_cell(cell_id) {
             return false;
         }
@@ -180,11 +180,11 @@ impl VoxelBoxEdit {
         self
     }
 
-    pub fn cells(&self) -> Vec<CellID> {
+    pub fn cells(&self) -> Vec<IVec3> {
         WorldEdit::new(self.min, self.max).cells()
     }
 
-    pub fn apply_to_cell(&self, cell_id: CellID, cell: &mut BrickHubCell) {
+    pub fn apply_to_cell(&self, cell_id: IVec3, cell: &mut BrickHubCell) {
         let size = CELL_SIZE as f32;
         let origin = cell_id.as_vec3() * size;
         let min_local = self.min - origin;
@@ -198,6 +198,7 @@ impl VoxelBoxEdit {
         {
             return;
         }
+
         let edge = Vec3::splat(size - 1.0);
         let lo = min_local.max(Vec3::ZERO).min(edge).ceil().as_uvec3();
         let hi = max_local.max(Vec3::ZERO).min(edge).floor().as_uvec3();
@@ -230,11 +231,11 @@ impl VoxelBoxEdit {
 }
 
 impl Edit for VoxelBoxEdit {
-    fn covered_cells(&self) -> Vec<CellID> {
+    fn covered_cells(&self) -> Vec<IVec3> {
         self.cells()
     }
 
-    fn apply(&self, cell_id: CellID, cell: &mut BrickHubCell) -> bool {
+    fn apply(&self, cell_id: IVec3, cell: &mut BrickHubCell) -> bool {
         if !WorldEdit::new(self.min, self.max).overlaps_cell(cell_id) {
             return false;
         }
@@ -314,12 +315,20 @@ mod tests {
         let touched: HashSet<IVec3> = region.cells().into_iter().collect();
         assert_eq!(touched.len(), 4);
 
-        let edit = DensityEdit::new(region, 1, DensityClassifyOptions::with_partial_brick_flag(ISOLEVEL, BRICK_MESH_FLAG), |corner, field| {
-            field.set_corner(corner, 1.0);
-        });
+        let edit = DensityEdit::new(
+            region,
+            1,
+            DensityClassifyOptions::with_partial_brick_flag(ISOLEVEL, BRICK_MESH_FLAG),
+            |corner, field| {
+                field.set_corner(corner, 1.0);
+            },
+        );
         let report = hub.apply_edits(&[Box::new(edit)]).unwrap();
         assert_eq!(report.touched.len(), 4);
-        assert_eq!(report.touched.iter().copied().collect::<HashSet<_>>(), touched);
+        assert_eq!(
+            report.touched.iter().copied().collect::<HashSet<_>>(),
+            touched
+        );
         assert!(report.missing.is_empty());
 
         for cell_id in &ids {
@@ -347,7 +356,10 @@ mod tests {
         assert_eq!(report.touched.len(), 0);
         assert_eq!(report.missing.len(), region.cells().len());
         for id in region.cells() {
-            assert!(hub.cell_key(id).is_none(), "cell {id:?} must not be admitted");
+            assert!(
+                hub.cell_key(id).is_none(),
+                "cell {id:?} must not be admitted"
+            );
         }
     }
 
@@ -374,7 +386,10 @@ mod tests {
         let occupied = handle
             .with(|cell| cell.map().voxel_is_occupied(UVec3::new(15, 15, 15)))
             .unwrap();
-        assert!(occupied, "stamped voxel must be occupied at its world position");
+        assert!(
+            occupied,
+            "stamped voxel must be occupied at its world position"
+        );
         // ...and the material must roundtrip through the same convention.
         let material = handle
             .with(|cell| cell.map().voxel_material(UVec3::new(15, 15, 15)))

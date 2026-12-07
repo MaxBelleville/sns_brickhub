@@ -1,4 +1,3 @@
-use bevy_math::prelude::{IVec3, UVec3};
 pub const CELL_DENSITY_HEADER_WORD: usize = 8;
 pub const CELL_GRID_MAX_ENTRIES: usize = 1_000_000;
 pub const CELL_DESCRIPTOR_WORDS: usize = 10;
@@ -92,10 +91,4 @@ pub const COLOR_MASK: u16 = u16::MAX & !KIND_MASK & !PROPERTY_MASK & !VOXEL_MESH
 pub const MAX_PROPERTY_INDEX: u16 = (1 << PROPERTY_BITS) - 1;
 pub const MAX_COLOR_INDEX: u16 = (1 << COLOR_BITS) - 1;
 
-pub type CellID = IVec3;
-pub type MapID = IVec3;
-pub type BrickID = UVec3;
-
 pub type MaterialID = u16;
-
-pub type BrickIndex = u32;
