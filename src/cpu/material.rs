@@ -1,6 +1,9 @@
-use crate::consts::{
-    COLOR_MASK, KIND_BITS, KIND_MASK, MAX_COLOR_INDEX, MAX_PROPERTY_INDEX, MaterialID,
-    PROPERTY_BITS, PROPERTY_MASK, VOXEL_MESH_FLAG_MASK, VOXELS_PER_BRICK,
+use crate::{
+    consts::{
+        COLOR_MASK, KIND_BITS, KIND_MASK, MAX_COLOR_INDEX, MAX_PROPERTY_INDEX, MaterialID,
+        PROPERTY_BITS, PROPERTY_MASK, VOXEL_MESH_FLAG_MASK, VOXELS_PER_BRICK,
+    },
+    error::PackedMaterialError,
 };
 
 #[derive(Default)]
@@ -125,10 +128,4 @@ pub fn with_voxel_mesh_flag(material: MaterialID, enabled: bool) -> MaterialID {
     } else {
         material & !VOXEL_MESH_FLAG_MASK
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PackedMaterialError {
-    PropertyOutOfRange(u16),
-    ColorOutOfRange(u16),
 }

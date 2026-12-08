@@ -1,6 +1,5 @@
 use super::index;
 use crate::{
-    box_dim,
     brick::Brick,
     consts::{
         BRICK_SIZE, BRICKMAP_SIZE, BRICKS_PER_BRICKMAP, CELL_SIZE, DENSITY_CORNERS_PER_AXIS,
@@ -10,11 +9,12 @@ use crate::{
         density::{BrickFill, DensityClassifyOptions, DensityField, corner_position},
         index::IndexGrid,
     },
-    flip_y, flip_y_vec, index_to_voxel, past_roof, voxel_to_index,
 };
 use bevy_math::{IVec3, UVec3};
 use smallvec::SmallVec;
-use sns_helper::prelude::Range;
+use sns_helper::prelude::{
+    Range, box_dim, flip_y, flip_y_vec, index_to_voxel, past_roof, voxel_to_index,
+};
 use std::collections::HashSet;
 
 use super::map_inner::*;

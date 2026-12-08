@@ -5,8 +5,8 @@ pub(crate) mod scheduler;
 use crate::consts::{BRICKS_PER_BRICKMAP, MATERIALS_PER_WORD};
 
 use crate::cpu::{CellUploadSnapshot, StorageType};
-
-use crate::{BrickHubError, CellKey, CellStore, CompactionFailure};
+use crate::error::{BrickHubError, CompactionFailure};
+use crate::{CellKey, CellStore};
 use allocators::{CompactionReservation, DeviceAllocator};
 use bevy_math::IVec3;
 use device::Buffers;

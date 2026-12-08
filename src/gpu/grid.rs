@@ -1,17 +1,6 @@
 use super::allocators::CellAllocation;
-use crate::consts::*;
+use crate::{consts::*, error::CellGridError};
 use bevy_math::IVec3;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CellGridError {
-    TooManyCells,
-    InvalidBounds,
-    GridTooLarge,
-    OffsetOverflow,
-    DescriptorTableOverflow,
-    CellOutOfGrid,
-    WordValueOutOfRange,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellGridBounds {

@@ -6,6 +6,7 @@ use crate::{
     CellKey, CellStore, IVec3,
     consts::MATERIALS_PER_WORD,
     cpu::{CellUploadSnapshot, StorageType},
+    error::{MigrationError, MigrationResolveError},
 };
 
 #[derive(Default)]
@@ -52,21 +53,6 @@ pub enum MigrationBuffer {
     Materials,
     Indices,
     Density,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MigrationResolveError {
-    pub id: IVec3,
-    pub key: CellKey,
-    pub buffer: MigrationBuffer,
-    pub old_count: usize,
-    pub new_count: usize,
-}
-
-#[derive(Debug)]
-pub(crate) struct MigrationError {
-    pub error: GpuError,
-    pub destination_uncertain: bool,
 }
 
 impl DeviceScheduler {

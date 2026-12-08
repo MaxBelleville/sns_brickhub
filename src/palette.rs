@@ -2,6 +2,7 @@ use crate::consts::MaterialID;
 use crate::cpu::material::{
     MaterialKind, color_index, encode_material, material_kind, property_index,
 };
+use crate::error::{MaterialPaletteError, MaterialReferenceError};
 use bevy_math::prelude::*;
 
 const HEADER_WORDS: usize = 4;
@@ -182,30 +183,10 @@ impl MaterialPalette {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MaterialPaletteError {
-    ColorCapacity,
-    PropertyCapacity,
-}
-
 /// The packed references produced by one `add_palette` batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaletteMaterials {
     pub lambertian: MaterialID,
     pub metal: MaterialID,
     pub dielectric: MaterialID,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MaterialReferenceError {
-    ReservedKind,
-    ColorOutOfRange,
-    PropertyOutOfRange,
-}
-
-/// One resident material reference rejected by palette validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidMaterialReference {
-    pub material: MaterialID,
-    pub reason: MaterialReferenceError,
 }

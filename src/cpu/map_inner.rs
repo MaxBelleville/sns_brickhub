@@ -6,13 +6,12 @@ use crate::{
         density::DensityField,
         index::{IndexGrid, IndexKind},
     },
-    flip_y_vec, voxel_to_index,
 };
 
 use super::map::BrickEditEvent;
 use bevy_math::UVec3;
 use smallvec::SmallVec;
-use sns_helper::prelude::LinearAllocator;
+use sns_helper::prelude::{LinearAllocator, flip_y_vec, voxel_to_index};
 pub struct BrickMapStorage {
     pub(super) bricks: LinearAllocator<Brick>,
     pub(super) materials: material::MaterialAllocator,

@@ -5,6 +5,7 @@ use crate::consts::{
 use crate::cpu::density::{DensityClassifyOptions, DensityField};
 use crate::cpu::material::{voxel_mesh_flag, with_voxel_mesh_flag};
 use crate::cpu::{CellDelta, StorageType, map};
+use crate::error::{CellAccessError, CellBuildError};
 use bevy_math::prelude::*;
 use bytemuck;
 use sns_helper::prelude::{Noise3d, NoiseKind3d, NoiseSampler, SampledNoise3d};
@@ -384,12 +385,6 @@ impl BrickHubCell {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CellBuildError {
-    InvalidLayerRange,
-    OverlappingLayers,
-}
-
 pub(super) struct CellSlot {
     key: super::CellKey,
     state: CellState,
@@ -503,12 +498,6 @@ impl CellHandle {
 pub struct CellKey {
     pub id: IVec3,
     pub generation: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CellAccessError {
-    Inactive(IVec3),
-    Poisoned(IVec3),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

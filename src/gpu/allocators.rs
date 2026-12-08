@@ -1,7 +1,8 @@
 use bevy_math::*;
 
-use crate::consts::{
-    BRICKS_PER_BRICKMAP, DENSITY_WORDS_PER_CELL, INDEX_WORDS_PER_CELL, VOXELS_PER_BRICK,
+use crate::{
+    consts::{BRICKS_PER_BRICKMAP, DENSITY_WORDS_PER_CELL, INDEX_WORDS_PER_CELL, VOXELS_PER_BRICK},
+    error::AllocationError,
 };
 
 use std::collections::HashMap;
@@ -439,14 +440,6 @@ impl CellAllocation {
     pub fn get_density_count(&self) -> usize {
         self.density_count
     }
-}
-
-#[derive(Debug)]
-pub enum AllocationError {
-    CapacityOverflow,
-    StaleCandidate(IVec3),
-    MissingReservation(IVec3),
-    StaleReservation(IVec3),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
