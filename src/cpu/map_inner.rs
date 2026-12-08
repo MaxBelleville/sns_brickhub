@@ -34,20 +34,6 @@ impl Default for BrickMapStorage {
 }
 
 impl BrickMapStorage {
-    pub fn allocate_material<K: IndexKind>(
-        &mut self,
-        brick_idx: usize,
-        events: &mut SmallVec<[BrickEditEvent; 4]>,
-    ) {
-        let brick = self.bricks.get_mut(brick_idx);
-
-        if brick.get_raw_index().is_unset() {
-            let base = self.materials.alloc_next_block();
-            brick.set_start_index::<K>(base);
-            events.push(BrickEditEvent::MaterialBlockAllocated { base });
-        }
-    }
-
     pub fn add_brick_occupancy(&mut self, brick_idx: usize, voxel: UVec3, voxel_index: usize) {
         let brick = self.bricks.get_mut(brick_idx);
         let word = voxel_index >> 6;
@@ -76,13 +62,51 @@ impl BrickMapStorage {
         Some(is_only_voxel)
     }
 
+    pub(crate) fn voxel_occ(&mut self, brick_idx: usize, voxel: UVec3, voxel_index: usize) {
+        self.bricks
+            .get_mut(brick_idx)
+            .set_voxel_occupied(voxel, voxel_index);
+    }
+
+    pub(crate) fn brick_empty(&self, brick_idx: usize) -> bool {
+        self.bricks.get(brick_idx).is_empty()
+    }
+
     pub fn get_voxel(&self, brick_idx: usize, voxel_index: usize) -> usize {
         let brick = self.bricks.get(brick_idx);
         brick.get_raw_index().value() as usize + voxel_index
     }
-
+    pub(crate) fn fill<T: IndexKind>(&mut self, brick_idx: usize, mat_base: u32) {
+        self.bricks.get_mut(brick_idx).fill_solid::<T>(mat_base);
+    }
     pub fn brick(&self, from: usize, to: usize) -> &[Brick] {
         self.bricks.slice_range(from, to)
+    }
+
+    pub(crate) fn start_idx<T: IndexKind>(&mut self, brick_idx: usize, mat_base: u32) {
+        self.bricks
+            .get_mut(brick_idx)
+            .set_start_index::<T>(mat_base);
+    }
+
+    pub(crate) fn allocate(&mut self) -> (usize, u32) {
+        let brick_index = self.bricks.allocate(Brick::default());
+        let material_base = self.materials.alloc_next_block();
+        (brick_index, material_base)
+    }
+
+    pub fn allocate_material<K: IndexKind>(
+        &mut self,
+        brick_idx: usize,
+        events: &mut SmallVec<[BrickEditEvent; 4]>,
+    ) {
+        let brick = self.bricks.get_mut(brick_idx);
+
+        if brick.get_raw_index().is_unset() {
+            let base = self.materials.alloc_next_block();
+            brick.set_start_index::<K>(base);
+            events.push(BrickEditEvent::MaterialBlockAllocated { base });
+        }
     }
 
     pub(crate) fn material(&self, from: usize, to: usize) -> &[MaterialID] {
@@ -93,34 +117,8 @@ impl BrickMapStorage {
         self.materials.get_material_id(idx)
     }
 
-    pub(crate) fn allocate(&mut self) -> (usize, u32) {
-        let brick_index = self.bricks.allocate(Brick::default());
-        let material_base = self.materials.alloc_next_block();
-        (brick_index, material_base)
-    }
-
-    pub(crate) fn start_idx<T: IndexKind>(&mut self, brick_idx: usize, mat_base: u32) {
-        self.bricks
-            .get_mut(brick_idx)
-            .set_start_index::<T>(mat_base);
-    }
-
-    pub(crate) fn fill<T: IndexKind>(&mut self, brick_idx: usize, mat_base: u32) {
-        self.bricks.get_mut(brick_idx).fill_solid::<T>(mat_base);
-    }
-
     pub(crate) fn write_mat(&mut self, index: usize, material: u16) {
         self.materials.write_material_id(index, material);
-    }
-
-    pub(crate) fn voxel_occ(&mut self, brick_idx: usize, voxel: UVec3, voxel_index: usize) {
-        self.bricks
-            .get_mut(brick_idx)
-            .set_voxel_occupied(voxel, voxel_index);
-    }
-
-    pub(crate) fn brick_empty(&self, brick_idx: usize) -> bool {
-        self.bricks.get(brick_idx).is_empty()
     }
 }
 

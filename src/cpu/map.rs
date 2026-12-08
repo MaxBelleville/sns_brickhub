@@ -76,29 +76,6 @@ pub struct BrickMap {
 }
 
 impl BrickMap {
-    pub fn active_brick_count(&self) -> u32 {
-        self.active_bricks
-    }
-
-    pub fn voxel_count(&self) -> usize {
-        let mut count = 0usize;
-
-        for index in 0..BRICKS_PER_BRICKMAP as u32 {
-            let coord = index_to_voxel(index, UVec3::splat(BRICK_SIZE as u32));
-            let Some(brick_index) = self.grid.index.get(coord) else {
-                continue;
-            };
-
-            let brick = self.storage.bricks.get(brick_index as usize);
-            count += brick.occupied_voxel_count() as usize;
-        }
-        count
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.active_bricks == 0
-    }
-
     pub fn fill_box(
         &mut self,
         min: UVec3,
@@ -109,6 +86,7 @@ impl BrickMap {
         // map is in same module; BrickEditEvent is in this module.
         let mut events = Vec::new();
         let dim = box_dim(min, max);
+
         for d in 0..dim.element_product() {
             let voxel = min + index_to_voxel(d, dim);
 
@@ -121,8 +99,324 @@ impl BrickMap {
         events
     }
 
+    pub(crate) fn restore_parts(
+        &mut self,
+        density_words: &[u32],
+        index_words: &[u32],
+        brick_words: &[u32],
+        material: MaterialID,
+    ) -> MapBuildRanges {
+        self.clear();
+        self.storage.density.fill_from_words(density_words);
+        self.grid.index.fill_from_words(index_words);
+        let words_per_brick = std::mem::size_of::<Brick>() / 4;
+
+        let bricks: Vec<Brick> = brick_words
+            .chunks_exact(words_per_brick)
+            .map(|chunk| {
+                let mut bytes = [0u8; std::mem::size_of::<Brick>()];
+
+                for (index, word) in chunk.iter().enumerate() {
+                    bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                bytemuck::pod_read_unaligned(&bytes)
+            })
+            .collect();
+
+        for brick in &bricks {
+            let index = self.storage.bricks.allocate(*brick);
+            let base = self.storage.materials.alloc_next_block();
+            self.storage
+                .materials
+                .fill_bucket_range(base as usize, VOXELS_PER_BRICK, material);
+            self.grid.status.set_active(index);
+        }
+
+        self.active_bricks = bricks.len() as u32;
+        MapBuildRanges {
+            brick_count: bricks.len(),
+            material_count: bricks.len() * VOXELS_PER_BRICK,
+        }
+    }
+
+    pub fn fill_solid(&mut self, material: MaterialID) {
+        self.clear();
+        for index in 0..BRICKS_PER_BRICKMAP as u32 {
+            let coord = index_to_voxel(index, UVec3::splat(BRICK_SIZE as u32));
+            let (brick_idx, mat_base) = self.storage.allocate();
+
+            self.storage.fill::<index::VoxelKind>(brick_idx, mat_base);
+
+            self.storage
+                .materials
+                .fill_bucket_range(mat_base as usize, VOXELS_PER_BRICK, material);
+
+            self.grid.index.set(coord, brick_idx as u32);
+            self.grid.status.set_active(brick_idx);
+        }
+        self.active_bricks = BRICKS_PER_BRICKMAP as u32;
+    }
+
+    pub(crate) fn build_from_sampler(
+        &mut self,
+        mut sample: impl FnMut(UVec3) -> Option<MaterialID>,
+    ) -> MapBuildRanges {
+        self.clear();
+
+        for brick_ordinal in 0..BRICKS_PER_BRICKMAP as u32 {
+            let brick_coord = index_to_voxel(brick_ordinal, UVec3::splat(BRICK_SIZE as u32));
+            let mut samples = [None; VOXELS_PER_BRICK];
+            let mut occupied_count = 0;
+
+            for local_idx in 0..BRICKS_PER_BRICKMAP as u32 {
+                let local = index_to_voxel(local_idx, UVec3::splat(BRICK_SIZE as u32));
+                // Storage local (lx, ly, lz) in the slot row; the flipped y matches the packed layout..
+
+                let world_voxel = brick_coord * UVec3::splat(BRICK_SIZE as u32)
+                    + flip_y_vec(local, BRICK_SIZE as u32);
+
+                let voxel_index = voxel_to_index(
+                    UVec3::new(local.x, local.y, local.z),
+                    UVec3::splat(BRICK_SIZE as u32),
+                );
+
+                let material = sample(world_voxel);
+                occupied_count += usize::from(material.is_some());
+                samples[voxel_index as usize] = material;
+            }
+
+            if occupied_count == 0 {
+                continue;
+            }
+
+            let (brick_idx, mat_base) = self.storage.allocate();
+
+            if occupied_count == VOXELS_PER_BRICK {
+                self.storage.fill::<index::VoxelKind>(brick_idx, mat_base);
+            } else {
+                self.storage
+                    .start_idx::<index::VoxelKind>(brick_idx, mat_base);
+
+                for voxel_index in 0..VOXELS_PER_BRICK {
+                    if samples[voxel_index].is_some() {
+                        self.storage.voxel_occ(
+                            brick_idx,
+                            index_to_voxel(voxel_index as u32, UVec3::splat(BRICK_SIZE as u32)),
+                            voxel_index,
+                        );
+                    }
+                }
+            }
+
+            for (voxel_index, material) in samples.into_iter().enumerate() {
+                if let Some(material) = material {
+                    self.storage
+                        .write_mat(mat_base as usize + voxel_index, material);
+                }
+            }
+
+            // Slots are indexed in packed brick space: the GPU looks up world brick row at grid row `7 - y`.
+            self.grid.index.set(
+                flip_y_vec(brick_coord, BRICKMAP_SIZE as u32),
+                brick_idx as u32,
+            );
+            self.grid.status.set_active(brick_idx);
+            self.active_bricks += 1;
+        }
+
+        self.derive_blocky_density();
+        MapBuildRanges {
+            brick_count: self.active_bricks as usize,
+            material_count: self.active_bricks as usize * VOXELS_PER_BRICK,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.storage = BrickMapStorage::default();
+        self.grid = BrickIndexGrid::default();
+        self.active_bricks = 0;
+    }
+
+    pub fn active_brick_count(&self) -> u32 {
+        self.active_bricks
+    }
+
     pub fn get_brick(&self, range: Range<usize>) -> &[Brick] {
         self.storage.brick(range.start(), range.end())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn brick_fill(&self, raw_brick: UVec3) -> Option<BrickFill> {
+        let word = BRICKS_PER_BRICKMAP + IndexGrid::index(raw_brick) / 16;
+        let shift = (IndexGrid::index(raw_brick) % 16) * 2;
+        let bits = (self.grid.index.slice_range(word, word + 1)[0] >> shift) & 0b11;
+        BrickFill::from_bits(bits)
+    }
+
+    pub fn brick_flags(&self, raw_brick: UVec3) -> u32 {
+        if past_roof(raw_brick.as_ivec3(), IVec3::splat(CELL_SIZE as i32 - 1)) {
+            return 0;
+        }
+        self.grid.index.brick_flags(raw_brick)
+    }
+
+    pub fn set_brick_mesh_flag_box(&mut self, origin: UVec3, count: UVec3, flag: u32) -> usize {
+        let mut updated = 0usize;
+        for d in 0..count.element_product() {
+            let dvec = index_to_voxel(d, count);
+            let coord = UVec3::new(origin.x + dvec.x, origin.y + dvec.y, origin.z + dvec.z);
+
+            if past_roof(coord.as_ivec3(), IVec3::splat(BRICKMAP_SIZE as i32)) {
+                self.grid.index.set_brick_flags(coord, flag);
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    pub fn voxel_is_occupied(&self, raw_voxel: UVec3) -> bool {
+        if past_roof(raw_voxel.as_ivec3(), IVec3::splat(CELL_SIZE as i32 - 1)) {
+            return false;
+        }
+
+        let address = PackedVoxelAddress::new(raw_voxel);
+        let Some(slot) = self.grid.index.get(address.brick_coord) else {
+            return false;
+        };
+
+        let brick = self.storage.bricks.get(slot as usize);
+        let voxel_index = address.voxel_index;
+        brick.test_occupancy(voxel_index >> 6, voxel_index & 63)
+    }
+
+    pub fn block_is_occupied(&self, raw_voxel: UVec3, stride: u32) -> bool {
+        if past_roof(raw_voxel.as_ivec3(), IVec3::splat(CELL_SIZE as i32 - 1)) {
+            return false;
+        }
+        let address = PackedVoxelAddress::new(raw_voxel);
+        let Some(slot) = self.grid.index.get(address.brick_coord) else {
+            return false;
+        };
+
+        let brick = self.storage.bricks.get(slot as usize);
+
+        match stride {
+            1 => {
+                let voxel_index = address.voxel_index;
+                brick.test_occupancy(voxel_index >> 6, voxel_index & 63)
+            }
+            2 => {
+                let group = brick.get_lod_4x4x4_idx(address.local_voxel);
+                (brick.lod_mask_4x4x4() & (1u64 << group)) != 0
+            }
+            4 => {
+                let group = brick.get_lod_2x2x2_idx(address.local_voxel);
+                (brick.lod_mask_2x2x2() & (1u8 << group)) != 0
+            }
+
+            _ => brick.lod_mask_2x2x2() != 0,
+        }
+    }
+
+    pub fn brick_slot(&self, raw_voxel: UVec3) -> Option<u32> {
+        if past_roof(raw_voxel.as_ivec3(), IVec3::splat(CELL_SIZE as i32 - 1)) {
+            return None;
+        }
+
+        self.grid
+            .index
+            .get(PackedVoxelAddress::new(raw_voxel).brick_coord)
+    }
+
+    pub fn get_or_alloc_brick(
+        &mut self,
+        brick_coord: UVec3,
+        events: &mut SmallVec<[BrickEditEvent; 4]>,
+    ) -> (usize, bool) {
+        match self.grid.index.get(brick_coord) {
+            Some(idx) => (idx as usize, false),
+            None => {
+                let idx = self.storage.bricks.allocate(Brick::default());
+                events.push(BrickEditEvent::BrickAllocated { brick_index: idx });
+                self.grid.index.set(brick_coord, idx as u32);
+                self.grid.status.set_active(idx);
+                (idx, true)
+            }
+        }
+    }
+
+    pub fn insert(&mut self, voxel: UVec3, material: MaterialID) -> SmallVec<[BrickEditEvent; 4]> {
+        let mut events = SmallVec::new();
+        let address = PackedVoxelAddress::new(voxel);
+
+        let (brick_idx, _was_new) = self.get_or_alloc_brick(address.brick_coord, &mut events);
+
+        if self.storage.brick_empty(brick_idx) {
+            self.active_bricks += 1;
+        }
+
+        self.storage
+            .allocate_material::<index::VoxelKind>(brick_idx, &mut events);
+
+        let voxel_offset = self.storage.get_voxel(brick_idx, address.voxel_index);
+
+        self.storage.write_mat(voxel_offset, material);
+
+        events.push(BrickEditEvent::VoxelMaterialChanged {
+            index: voxel_offset,
+        });
+
+        self.storage
+            .add_brick_occupancy(brick_idx, address.local_voxel, address.voxel_index);
+
+        events
+    }
+
+    pub fn remove(&mut self, voxel: UVec3) -> SmallVec<[BrickEditEvent; 4]> {
+        let mut events = SmallVec::new();
+        let address = PackedVoxelAddress::new(voxel);
+
+        let Some(brick_index) = self
+            .grid
+            .index
+            .get(address.brick_coord)
+            .map(|index| index as usize)
+        else {
+            return events;
+        };
+
+        let brick = self.storage.bricks.get_mut(brick_index);
+        let material_index = brick.get_raw_index().value() as usize + address.voxel_index;
+
+        let Some(was_only_voxel) = self.storage.clear_brick_occupancy(
+            brick_index,
+            address.voxel_index,
+            address.local_voxel,
+        ) else {
+            return events;
+        };
+
+        self.storage.materials.remove_bucket_index(material_index);
+        events.push(BrickEditEvent::VoxelMaterialChanged {
+            index: material_index,
+        });
+
+        if was_only_voxel {
+            self.grid.index.clear(address.brick_coord);
+            self.grid.status.set_inactive(brick_index);
+            events.push(BrickEditEvent::BrickBecameEmpty { brick_index });
+            self.active_bricks -= 1;
+        }
+
+        events
+    }
+
+    pub fn get_indices(&self, range: Range<usize>) -> &[u32] {
+        self.grid.index.slice_range(range.start(), range.end())
+    }
+
+    pub(crate) fn index_words(&self) -> &[u32] {
+        self.grid.index.words()
     }
 
     pub fn get_material(&self, range: Range<usize>) -> &[MaterialID] {
@@ -173,52 +467,31 @@ impl BrickMap {
         ids
     }
 
-    pub fn get_indices(&self, range: Range<usize>) -> &[u32] {
-        self.grid.index.slice_range(range.start(), range.end())
-    }
+    pub fn voxel_material(&self, voxel: UVec3) -> Option<MaterialID> {
+        let address = PackedVoxelAddress::new(voxel);
+        let slot = self.grid.index.get(address.brick_coord)? as usize;
+        let brick = self.storage.bricks.get(slot);
 
-    pub(crate) fn index_words(&self) -> &[u32] {
-        self.grid.index.words()
-    }
-
-    pub(crate) fn restore_parts(
-        &mut self,
-        density_words: &[u32],
-        index_words: &[u32],
-        brick_words: &[u32],
-        material: MaterialID,
-    ) -> MapBuildRanges {
-        self.clear();
-        self.storage.density.fill_from_words(density_words);
-        self.grid.index.fill_from_words(index_words);
-        let words_per_brick = std::mem::size_of::<Brick>() / 4;
-
-        let bricks: Vec<Brick> = brick_words
-            .chunks_exact(words_per_brick)
-            .map(|chunk| {
-                let mut bytes = [0u8; std::mem::size_of::<Brick>()];
-
-                for (index, word) in chunk.iter().enumerate() {
-                    bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
-                }
-                bytemuck::pod_read_unaligned(&bytes)
-            })
-            .collect();
-
-        for brick in &bricks {
-            let index = self.storage.bricks.allocate(*brick);
-            let base = self.storage.materials.alloc_next_block();
-            self.storage
-                .materials
-                .fill_bucket_range(base as usize, VOXELS_PER_BRICK, material);
-            self.grid.status.set_active(index);
+        if !brick.test_occupancy(address.voxel_index >> 6, address.voxel_index & 63) {
+            return None;
         }
 
-        self.active_bricks = bricks.len() as u32;
-        MapBuildRanges {
-            brick_count: bricks.len(),
-            material_count: bricks.len() * VOXELS_PER_BRICK,
+        let offset = self.storage.get_voxel(slot, address.voxel_index);
+        self.storage.material_id(offset)
+    }
+
+    pub fn set_voxel_material(&mut self, voxel: UVec3, material: MaterialID) -> Option<usize> {
+        let address = PackedVoxelAddress::new(voxel);
+        let slot = self.grid.index.get(address.brick_coord)? as usize;
+        let brick = self.storage.bricks.get(slot);
+
+        if !brick.test_occupancy(address.voxel_index >> 6, address.voxel_index & 63) {
+            return None;
         }
+
+        let offset = self.storage.get_voxel(slot, address.voxel_index);
+        self.storage.write_mat(offset, material);
+        Some(offset)
     }
 
     pub fn density(&self) -> &DensityField {
@@ -227,87 +500,6 @@ impl BrickMap {
 
     pub fn density_mut(&mut self) -> &mut DensityField {
         &mut self.storage.density
-    }
-    #[allow(dead_code)]
-    pub(crate) fn brick_fill(&self, raw_brick: UVec3) -> Option<BrickFill> {
-        let word = BRICKS_PER_BRICKMAP + IndexGrid::index(raw_brick) / 16;
-        let shift = (IndexGrid::index(raw_brick) % 16) * 2;
-        let bits = (self.grid.index.slice_range(word, word + 1)[0] >> shift) & 0b11;
-        BrickFill::from_bits(bits)
-    }
-
-    pub fn brick_flags(&self, raw_brick: UVec3) -> u32 {
-        if past_roof(raw_brick.as_ivec3(), IVec3::splat(CELL_SIZE as i32 - 1)) {
-            return 0;
-        }
-        self.grid.index.brick_flags(raw_brick)
-    }
-
-    pub fn set_brick_mesh_flag_box(&mut self, origin: UVec3, count: UVec3, flag: u32) -> usize {
-        let mut updated = 0usize;
-        for d in 0..count.element_product() {
-            let dvec = index_to_voxel(d, count);
-            let coord = UVec3::new(origin.x + dvec.x, origin.y + dvec.y, origin.z + dvec.z);
-
-            if past_roof(coord.as_ivec3(), IVec3::splat(BRICKMAP_SIZE as i32)) {
-                self.grid.index.set_brick_flags(coord, flag);
-                updated += 1;
-            }
-        }
-        updated
-    }
-
-    pub fn voxel_is_occupied(&self, raw_voxel: UVec3) -> bool {
-        if past_roof(raw_voxel.as_ivec3(), IVec3::splat(CELL_SIZE as i32 - 1)) {
-            return false;
-        }
-        let address = PackedVoxelAddress::new(raw_voxel);
-        let Some(slot) = self.grid.index.get(address.brick_coord) else {
-            return false;
-        };
-
-        let brick = self.storage.bricks.get(slot as usize);
-        let voxel_index = address.voxel_index;
-        brick.test_occupancy(voxel_index >> 6, voxel_index & 63)
-    }
-
-    pub fn block_is_occupied(&self, raw_voxel: UVec3, stride: u32) -> bool {
-        if past_roof(raw_voxel.as_ivec3(), IVec3::splat(CELL_SIZE as i32 - 1)) {
-            return false;
-        }
-        let address = PackedVoxelAddress::new(raw_voxel);
-        let Some(slot) = self.grid.index.get(address.brick_coord) else {
-            return false;
-        };
-
-        let brick = self.storage.bricks.get(slot as usize);
-
-        match stride {
-            1 => {
-                let voxel_index = address.voxel_index;
-                brick.test_occupancy(voxel_index >> 6, voxel_index & 63)
-            }
-            2 => {
-                let group = brick.get_lod_4x4x4_idx(address.local_voxel);
-                (brick.lod_mask_4x4x4() & (1u64 << group)) != 0
-            }
-            4 => {
-                let group = brick.get_lod_2x2x2_idx(address.local_voxel);
-                (brick.lod_mask_2x2x2() & (1u8 << group)) != 0
-            }
-
-            _ => brick.lod_mask_2x2x2() != 0,
-        }
-    }
-
-    pub fn brick_slot(&self, raw_voxel: UVec3) -> Option<u32> {
-        if past_roof(raw_voxel.as_ivec3(), IVec3::splat(CELL_SIZE as i32 - 1)) {
-            return None;
-        }
-
-        self.grid
-            .index
-            .get(PackedVoxelAddress::new(raw_voxel).brick_coord)
     }
 
     pub(crate) fn build_from_density(
@@ -392,6 +584,7 @@ impl BrickMap {
                                     z1 + row_base + axis,
                                     options.density_threshold,
                                 );
+
                         let inside = (wide | (wide >> 1)) & 0x00FF;
                         if inside == 0 {
                             continue;
@@ -438,102 +631,6 @@ impl BrickMap {
         }
     }
 
-    pub fn fill_solid(&mut self, material: MaterialID) {
-        self.clear();
-        for index in 0..BRICKS_PER_BRICKMAP as u32 {
-            let coord = index_to_voxel(index, UVec3::splat(BRICK_SIZE as u32));
-            let (brick_idx, mat_base) = self.storage.allocate();
-
-            self.storage.fill::<index::VoxelKind>(brick_idx, mat_base);
-
-            self.storage
-                .materials
-                .fill_bucket_range(mat_base as usize, VOXELS_PER_BRICK, material);
-
-            self.grid.index.set(coord, brick_idx as u32);
-            self.grid.status.set_active(brick_idx);
-        }
-        self.active_bricks = BRICKS_PER_BRICKMAP as u32;
-    }
-
-    pub(crate) fn build_from_sampler(
-        &mut self,
-        mut sample: impl FnMut(UVec3) -> Option<MaterialID>,
-    ) -> MapBuildRanges {
-        self.clear();
-
-        for brick_ordinal in 0..BRICKS_PER_BRICKMAP as u32 {
-            let brick_coord = index_to_voxel(brick_ordinal, UVec3::splat(BRICK_SIZE as u32));
-            let mut samples = [None; VOXELS_PER_BRICK];
-            let mut occupied_count = 0;
-
-            for local_idx in 0..BRICKS_PER_BRICKMAP as u32 {
-                let local = index_to_voxel(local_idx, UVec3::splat(BRICK_SIZE as u32));
-                // Storage local (lx, ly, lz) in the slot row; the
-                // flipped y matches the packed layout read by the GPU.
-
-                let world_voxel = brick_coord * UVec3::splat(BRICK_SIZE as u32)
-                    + flip_y_vec(local, BRICK_SIZE as u32);
-
-                let voxel_index = voxel_to_index(
-                    UVec3::new(local.x, local.y, local.z),
-                    UVec3::splat(BRICK_SIZE as u32),
-                );
-
-                let material = sample(world_voxel);
-                occupied_count += usize::from(material.is_some());
-                samples[voxel_index as usize] = material;
-            }
-
-            if occupied_count == 0 {
-                continue;
-            }
-
-            let (brick_idx, mat_base) = self.storage.allocate();
-
-            if occupied_count == VOXELS_PER_BRICK {
-                self.storage.fill::<index::VoxelKind>(brick_idx, mat_base);
-            } else {
-                self.storage
-                    .start_idx::<index::VoxelKind>(brick_idx, mat_base);
-
-                for voxel_index in 0..VOXELS_PER_BRICK {
-                    if samples[voxel_index].is_some() {
-                        self.storage.voxel_occ(
-                            brick_idx,
-                            index_to_voxel(voxel_index as u32, UVec3::splat(BRICK_SIZE as u32)),
-                            voxel_index,
-                        );
-                    }
-                }
-            }
-
-            for (voxel_index, material) in samples.into_iter().enumerate() {
-                if let Some(material) = material {
-                    self.storage
-                        .write_mat(mat_base as usize + voxel_index, material);
-                }
-            }
-
-            // Slots are indexed in packed brick space: the GPU looks up
-            // world brick row `y` at grid row `7 - y`.
-            self.grid.index.set(
-                flip_y_vec(brick_coord, BRICKMAP_SIZE as u32),
-                brick_idx as u32,
-            );
-            self.grid.status.set_active(brick_idx);
-            self.active_bricks += 1;
-        }
-
-        self.derive_blocky_density();
-        MapBuildRanges {
-            brick_count: self.active_bricks as usize,
-            material_count: self.active_bricks as usize * VOXELS_PER_BRICK,
-        }
-    }
-
-    /// Derives a blocky density field from stored occupancy so cells built through the
-    /// occupancy API also render through the density baseline
     fn derive_blocky_density(&mut self) {
         let cell_max = (CELL_SIZE - 1) as u32;
         let corner_count = DENSITY_CORNERS_PER_CELL;
@@ -568,120 +665,23 @@ impl BrickMap {
         }
     }
 
-    pub fn insert(&mut self, voxel: UVec3, material: MaterialID) -> SmallVec<[BrickEditEvent; 4]> {
-        let mut events = SmallVec::new();
-        let address = PackedVoxelAddress::new(voxel);
+    pub fn voxel_count(&self) -> usize {
+        let mut count = 0usize;
 
-        let (brick_idx, _was_new) = self.get_or_alloc_brick(address.brick_coord, &mut events);
+        for index in 0..BRICKS_PER_BRICKMAP as u32 {
+            let coord = index_to_voxel(index, UVec3::splat(BRICK_SIZE as u32));
+            let Some(brick_index) = self.grid.index.get(coord) else {
+                continue;
+            };
 
-        if self.storage.brick_empty(brick_idx) {
-            self.active_bricks += 1;
+            let brick = self.storage.bricks.get(brick_index as usize);
+            count += brick.occupied_voxel_count() as usize;
         }
-
-        self.storage
-            .allocate_material::<index::VoxelKind>(brick_idx, &mut events);
-
-        let voxel_offset = self.storage.get_voxel(brick_idx, address.voxel_index);
-
-        self.storage.write_mat(voxel_offset, material);
-
-        events.push(BrickEditEvent::VoxelMaterialChanged {
-            index: voxel_offset,
-        });
-
-        self.storage
-            .add_brick_occupancy(brick_idx, address.local_voxel, address.voxel_index);
-
-        events
+        count
     }
 
-    pub fn remove(&mut self, voxel: UVec3) -> SmallVec<[BrickEditEvent; 4]> {
-        let mut events = SmallVec::new();
-        let address = PackedVoxelAddress::new(voxel);
-
-        let Some(brick_index) = self
-            .grid
-            .index
-            .get(address.brick_coord)
-            .map(|index| index as usize)
-        else {
-            return events;
-        };
-
-        let brick = self.storage.bricks.get_mut(brick_index);
-        let material_index = brick.get_raw_index().value() as usize + address.voxel_index;
-
-        let Some(was_only_voxel) = self.storage.clear_brick_occupancy(
-            brick_index,
-            address.voxel_index,
-            address.local_voxel,
-        ) else {
-            return events;
-        };
-
-        self.storage.materials.remove_bucket_index(material_index);
-        events.push(BrickEditEvent::VoxelMaterialChanged {
-            index: material_index,
-        });
-
-        if was_only_voxel {
-            self.grid.index.clear(address.brick_coord);
-            self.grid.status.set_inactive(brick_index);
-            events.push(BrickEditEvent::BrickBecameEmpty { brick_index });
-            self.active_bricks -= 1;
-        }
-
-        events
-    }
-
-    pub fn voxel_material(&self, voxel: UVec3) -> Option<MaterialID> {
-        let address = PackedVoxelAddress::new(voxel);
-        let slot = self.grid.index.get(address.brick_coord)? as usize;
-        let brick = self.storage.bricks.get(slot);
-
-        if !brick.test_occupancy(address.voxel_index >> 6, address.voxel_index & 63) {
-            return None;
-        }
-
-        let offset = self.storage.get_voxel(slot, address.voxel_index);
-        self.storage.material_id(offset)
-    }
-
-    pub fn set_voxel_material(&mut self, voxel: UVec3, material: MaterialID) -> Option<usize> {
-        let address = PackedVoxelAddress::new(voxel);
-        let slot = self.grid.index.get(address.brick_coord)? as usize;
-        let brick = self.storage.bricks.get(slot);
-
-        if !brick.test_occupancy(address.voxel_index >> 6, address.voxel_index & 63) {
-            return None;
-        }
-
-        let offset = self.storage.get_voxel(slot, address.voxel_index);
-        self.storage.write_mat(offset, material);
-        Some(offset)
-    }
-
-    pub fn get_or_alloc_brick(
-        &mut self,
-        brick_coord: UVec3,
-        events: &mut SmallVec<[BrickEditEvent; 4]>,
-    ) -> (usize, bool) {
-        match self.grid.index.get(brick_coord) {
-            Some(idx) => (idx as usize, false),
-            None => {
-                let idx = self.storage.bricks.allocate(Brick::default());
-                events.push(BrickEditEvent::BrickAllocated { brick_index: idx });
-                self.grid.index.set(brick_coord, idx as u32);
-                self.grid.status.set_active(idx);
-                (idx, true)
-            }
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.storage = BrickMapStorage::default();
-        self.grid = BrickIndexGrid::default();
-        self.active_bricks = 0;
+    pub fn is_empty(&self) -> bool {
+        self.active_bricks == 0
     }
 }
 
