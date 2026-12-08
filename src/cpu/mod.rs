@@ -37,46 +37,17 @@ pub(crate) enum DeltaState {
     Active,
 }
 
-#[derive(Default)]
-pub(crate) struct CellDeltaRange {
-    range: sns_helper::prelude::Range<usize>,
-    state: DeltaState,
+pub(crate) struct UploadRange {
+    pub(crate) storage: StorageType,
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    pub(crate) destination: usize,
 }
 
-impl CellDeltaRange {
-    pub(crate) fn register(&mut self, index: usize) {
-        self.register_range(index, index + 1);
-    }
-
-    pub(crate) fn register_range(&mut self, from: usize, to: usize) {
-        if self.state == DeltaState::Active {
-            self.range.set_start(self.range.start().min(from));
-            self.range.set_end(self.range.end().max(to));
-        } else {
-            self.range.set_start(from);
-            self.range.set_end(to);
-            self.state = DeltaState::Active;
-        }
-    }
-
-    pub(crate) fn take(&mut self) -> Option<(usize, usize)> {
-        if self.state == DeltaState::Active {
-            let range = (self.range.start(), self.range.end());
-            *self = Self::default();
-            Some(range)
-        } else {
-            None
-        }
-    }
-
-    /// Non-destructive view of the pending range, for diagnostics/tests.
-    pub(crate) fn peek(&self) -> Option<(usize, usize)> {
-        (self.state == DeltaState::Active).then(|| (self.range.start(), self.range.end()))
-    }
-
-    pub(crate) fn clear(&mut self) {
-        *self = Self::default();
-    }
+pub(crate) struct CellUploadSnapshot {
+    pub(crate) id: IVec3,
+    pub(crate) key: CellKey,
+    pub(crate) ranges: Vec<UploadRange>,
 }
 
 #[derive(Default)]
@@ -126,17 +97,46 @@ impl CellDelta {
     }
 }
 
-pub(crate) struct UploadRange {
-    pub(crate) storage: StorageType,
-    pub(crate) from: usize,
-    pub(crate) to: usize,
-    pub(crate) destination: usize,
+#[derive(Default)]
+pub(crate) struct CellDeltaRange {
+    range: sns_helper::prelude::Range<usize>,
+    state: DeltaState,
 }
 
-pub(crate) struct CellUploadSnapshot {
-    pub(crate) id: IVec3,
-    pub(crate) key: CellKey,
-    pub(crate) ranges: Vec<UploadRange>,
+impl CellDeltaRange {
+    pub(crate) fn register(&mut self, index: usize) {
+        self.register_range(index, index + 1);
+    }
+
+    pub(crate) fn register_range(&mut self, from: usize, to: usize) {
+        if self.state == DeltaState::Active {
+            self.range.set_start(self.range.start().min(from));
+            self.range.set_end(self.range.end().max(to));
+        } else {
+            self.range.set_start(from);
+            self.range.set_end(to);
+            self.state = DeltaState::Active;
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Option<(usize, usize)> {
+        if self.state == DeltaState::Active {
+            let range = (self.range.start(), self.range.end());
+            *self = Self::default();
+            Some(range)
+        } else {
+            None
+        }
+    }
+
+    /// Non-destructive view of the pending range, for diagnostics/tests.
+    pub(crate) fn peek(&self) -> Option<(usize, usize)> {
+        (self.state == DeltaState::Active).then(|| (self.range.start(), self.range.end()))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Owns CPU cell state, generation tickets, and logical residency.
@@ -156,17 +156,48 @@ pub(crate) struct CellStore {
 }
 
 impl CellStore {
-    pub(crate) fn has_pending_uploads(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn mark_dirty(&self) {
-        self.dirty.store(true, Ordering::Release);
-    }
-
     pub(crate) fn get_slot(&self, id: IVec3) -> Option<Arc<Mutex<CellSlot>>> {
         self.cells.get(&id).cloned()
+    }
+
+    pub(crate) fn contains(&self, id: IVec3) -> bool {
+        self.cells.contains_key(&id)
+    }
+
+    pub(crate) fn cell_key(&self, id: IVec3) -> Option<CellKey> {
+        let slot = self.cells.get(&id)?;
+        let state = slot.lock().ok()?;
+        state.get_resident().then(|| state.key())
+    }
+
+    pub(crate) fn cell_handle(&self, id: IVec3) -> Option<CellHandle> {
+        let slot = self.cells.get(&id)?.clone();
+        let state = slot.lock().ok()?;
+
+        if !state.get_resident() {
+            return None;
+        }
+
+        let key = state.key();
+        drop(state);
+        Some(CellHandle::new(key, slot, self.dirty.clone()))
+    }
+
+    pub(crate) fn insert_cell(&mut self, id: IVec3, cell: BrickHubCell) -> CellKey {
+        self.next_cell_generation = self
+            .next_cell_generation
+            .checked_add(1)
+            .expect("cell generation exhausted");
+
+        let key = CellKey {
+            id,
+            generation: self.next_cell_generation,
+        };
+
+        self.cells
+            .insert(id, Arc::new(Mutex::new(CellSlot::new(key, true, cell))));
+        self.dirty.store(true, Ordering::Release);
+        key
     }
 
     pub(crate) fn resident_cell_ids(&self) -> Result<Vec<IVec3>, crate::BrickHubError> {
@@ -197,20 +228,37 @@ impl CellStore {
         Ok(ids.into_iter().collect())
     }
 
-    pub(crate) fn classify_ring(&self, id: IVec3, view: IVec3) -> Option<u8> {
-        classify_ring(id, view, self.look_at)
-    }
-
-    pub(crate) fn classify_section(&self, section: IVec2, view: IVec2) -> Option<u8> {
-        classify_section(section, view, self.look_at)
-    }
-
     /// Every cell in the section has a resident slot.
     pub(crate) fn section_resident(&self, section: Section) -> bool {
         section
             .cell_ids()
             .iter()
             .all(|&id| self.cell_key(id).is_some())
+    }
+
+    pub(crate) fn validate_gpu_uses(&self, keys: &[CellKey]) -> Result<(), crate::BrickHubError> {
+        let mut first_error = None;
+        for &key in keys {
+            let Some(slot) = self.cells.get(&key.id) else {
+                first_error.get_or_insert(crate::BrickHubError::MissingCell(key.id));
+                continue;
+            };
+
+            let state = match slot.lock() {
+                Ok(state) => state,
+                Err(_) => {
+                    first_error.get_or_insert(crate::BrickHubError::CellPoisoned(key.id));
+                    continue;
+                }
+            };
+
+            if state.key() != key {
+                first_error.get_or_insert(crate::BrickHubError::MissingCell(key.id));
+            } else if !state.get_resident() {
+                first_error.get_or_insert(crate::BrickHubError::CellEvicting(key.id));
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     pub(crate) fn touch_section(&mut self, section: IVec2, ring: u8, frame: u64) {
@@ -239,56 +287,12 @@ impl CellStore {
         self.residency.touch_section(evicted, ring, frame);
     }
 
-    pub(crate) fn set_look_at(&mut self, look_at: Option<Vec3>) {
-        self.look_at = look_at;
+    pub(crate) fn classify_ring(&self, id: IVec3, view: IVec3) -> Option<u8> {
+        classify_ring(id, view, self.look_at)
     }
 
-    pub(crate) fn contains(&self, id: IVec3) -> bool {
-        self.cells.contains_key(&id)
-    }
-
-    pub(crate) fn cell_key(&self, id: IVec3) -> Option<CellKey> {
-        let slot = self.cells.get(&id)?;
-        let state = slot.lock().ok()?;
-        state.get_resident().then(|| state.key())
-    }
-
-    pub(crate) fn validate_gpu_uses(&self, keys: &[CellKey]) -> Result<(), crate::BrickHubError> {
-        let mut first_error = None;
-        for &key in keys {
-            let Some(slot) = self.cells.get(&key.id) else {
-                first_error.get_or_insert(crate::BrickHubError::MissingCell(key.id));
-                continue;
-            };
-
-            let state = match slot.lock() {
-                Ok(state) => state,
-                Err(_) => {
-                    first_error.get_or_insert(crate::BrickHubError::CellPoisoned(key.id));
-                    continue;
-                }
-            };
-
-            if state.key() != key {
-                first_error.get_or_insert(crate::BrickHubError::MissingCell(key.id));
-            } else if !state.get_resident() {
-                first_error.get_or_insert(crate::BrickHubError::CellEvicting(key.id));
-            }
-        }
-        first_error.map_or(Ok(()), Err)
-    }
-
-    pub(crate) fn cell_handle(&self, id: IVec3) -> Option<CellHandle> {
-        let slot = self.cells.get(&id)?.clone();
-        let state = slot.lock().ok()?;
-
-        if !state.get_resident() {
-            return None;
-        }
-
-        let key = state.key();
-        drop(state);
-        Some(CellHandle::new(key, slot, self.dirty.clone()))
+    pub(crate) fn classify_section(&self, section: IVec2, view: IVec2) -> Option<u8> {
+        classify_section(section, view, self.look_at)
     }
 
     pub(crate) fn touch(&mut self, id: IVec3, ring: u8, frame: u64) {
@@ -307,6 +311,25 @@ impl CellStore {
     pub(crate) fn begin_generation(&mut self, id: IVec3, view: IVec3) -> Option<GenerationToken> {
         self.classify_ring(id, view)?;
         self.begin_generation_unchecked(id)
+    }
+
+    pub(crate) fn is_resident_key(&self, key: CellKey) -> bool {
+        self.cells.get(&key.id).is_some_and(|slot| {
+            slot.lock()
+                .is_ok_and(|slot| slot.key() == key && slot.get_resident())
+        })
+    }
+
+    pub(crate) fn set_look_at(&mut self, look_at: Option<Vec3>) {
+        self.look_at = look_at;
+    }
+    pub(crate) fn has_pending_uploads(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
     }
 
     /// Section generation has already been classified in 2D; do not re-run the 3D cell cone rule.
@@ -399,23 +422,6 @@ impl CellStore {
         Ok(key)
     }
 
-    pub(crate) fn insert_cell(&mut self, id: IVec3, cell: BrickHubCell) -> CellKey {
-        self.next_cell_generation = self
-            .next_cell_generation
-            .checked_add(1)
-            .expect("cell generation exhausted");
-
-        let key = CellKey {
-            id,
-            generation: self.next_cell_generation,
-        };
-
-        self.cells
-            .insert(id, Arc::new(Mutex::new(CellSlot::new(key, true, cell))));
-        self.dirty.store(true, Ordering::Release);
-        key
-    }
-
     pub(crate) fn snapshot_uploads(&self) -> Result<Vec<CellUploadSnapshot>, crate::BrickHubError> {
         if !self.dirty.load(Ordering::Acquire) {
             return Ok(Vec::new());
@@ -501,12 +507,5 @@ impl CellStore {
             self.dirty.store(true, Ordering::Release);
         }
         Ok(())
-    }
-
-    pub(crate) fn is_resident_key(&self, key: CellKey) -> bool {
-        self.cells.get(&key.id).is_some_and(|slot| {
-            slot.lock()
-                .is_ok_and(|slot| slot.key() == key && slot.get_resident())
-        })
     }
 }

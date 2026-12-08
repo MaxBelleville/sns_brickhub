@@ -7,6 +7,103 @@ use crate::{
 
 use std::collections::HashMap;
 
+#[derive(Clone, Copy, Debug, Default)]
+struct Allocation {
+    base: usize,
+    count: usize,
+}
+
+impl Allocation {
+    fn new(base: usize, count: usize) -> Self {
+        Self { base, count }
+    }
+}
+/// In-flight allocation state for a cell admission or a compaction relocation.
+/// A `None` slot means the range has not been taken (or, for density, is absent).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PartialCellAllocation {
+    ring: u8,
+    brick: Option<Allocation>,
+    material: Option<Allocation>,
+    index: Option<Allocation>,
+    density: Option<Allocation>,
+}
+
+impl PartialCellAllocation {
+    fn take_brick(
+        &mut self,
+        allocator: &mut RangeAllocator,
+        count: usize,
+    ) -> Result<(), AllocationError> {
+        let base = allocator.alloc(count)?;
+        self.brick = Some(Allocation::new(base, count));
+        Ok(())
+    }
+
+    fn take_material(
+        &mut self,
+        allocator: &mut RangeAllocator,
+        count: usize,
+    ) -> Result<(), AllocationError> {
+        let base = allocator.alloc(count)?;
+        self.material = Some(Allocation::new(base, count));
+        Ok(())
+    }
+
+    fn take_index(
+        &mut self,
+        allocator: &mut RangeAllocator,
+        count: usize,
+    ) -> Result<(), AllocationError> {
+        let base = allocator.alloc(count)?;
+        self.index = Some(Allocation::new(base, count));
+        Ok(())
+    }
+
+    fn take_density(
+        &mut self,
+        allocator: &mut RangeAllocator,
+        count: usize,
+    ) -> Result<(), AllocationError> {
+        if count == 0 {
+            // A zero-sized density field is absent; there is nothing to reserve.
+            return Ok(());
+        }
+        let base = allocator.alloc(count)?;
+        self.density = Some(Allocation::new(base, count));
+        Ok(())
+    }
+}
+
+impl TryFrom<PartialCellAllocation> for CellAllocation {
+    type Error = AllocationError;
+
+    fn try_from(partial: PartialCellAllocation) -> Result<Self, Self::Error> {
+        let brick = partial
+            .brick
+            .ok_or(AllocationError::MissingAllocationSlot)?;
+        let material = partial
+            .material
+            .ok_or(AllocationError::MissingAllocationSlot)?;
+        let index = partial
+            .index
+            .ok_or(AllocationError::MissingAllocationSlot)?;
+        let density = partial.density;
+
+        Ok(CellAllocation {
+            brick_base: brick.base,
+            brick_count: brick.count,
+            material_base: material.base,
+            material_count: material.count,
+            index_base: index.base,
+            index_count: index.count,
+            density_base: density.map_or(0, |slot| slot.base),
+            density_count: density.map_or(0, |slot| slot.count),
+            ring: partial.ring,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct DeviceAllocator {
     bricks: RangeAllocator,
@@ -26,41 +123,27 @@ impl DeviceAllocator {
             } else {
                 0
             };
-
-            // Allocate from free ranges or grow
-            let brick_base = self
-                .bricks
-                .alloc(BRICKS_PER_BRICKMAP)
-                .expect("brick allocation overflow");
-
-            let material_base = self
-                .materials
-                .alloc(BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK)
-                .expect("material allocation overflow");
-
-            let index_base = self
-                .indices
-                .alloc(INDEX_WORDS_PER_CELL)
-                .expect("index allocation overflow");
-
-            let density_base = if density_enabled {
-                self.density
-                    .alloc(density_count)
-                    .expect("density allocation overflow")
-            } else {
-                0
-            };
-            CellAllocation {
-                brick_base,
-                brick_count: BRICKS_PER_BRICKMAP,
-                material_base,
-                material_count: BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK,
-                index_base,
-                index_count: INDEX_WORDS_PER_CELL,
-                density_base,
-                density_count,
+            let mut partial = PartialCellAllocation {
                 ring,
-            }
+                brick: None,
+                material: None,
+                index: None,
+                density: None,
+            };
+            partial
+                .take_brick(&mut self.bricks, BRICKS_PER_BRICKMAP)
+                .expect("brick allocation overflow");
+            partial
+                .take_material(&mut self.materials, BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK)
+                .expect("material allocation overflow");
+            partial
+                .take_index(&mut self.indices, INDEX_WORDS_PER_CELL)
+                .expect("index allocation overflow");
+            partial
+                .take_density(&mut self.density, density_count)
+                .expect("density allocation overflow");
+            CellAllocation::try_from(partial)
+                .expect("admitted partial always has brick/material/index slots")
         })
     }
 
@@ -80,66 +163,29 @@ impl DeviceAllocator {
         for candidate in candidates {
             let old = candidate.old_alloc;
 
-            let brick_base = match self.bricks.alloc(old.brick_count) {
-                Ok(base) => base,
-                Err(error) => {
-                    for reserved in reservations {
-                        self.free_allocation(reserved.new);
-                    }
-                    return Err(error);
-                }
+            let mut partial = PartialCellAllocation {
+                ring: old.ring,
+                brick: None,
+                material: None,
+                index: None,
+                density: None,
             };
 
-            let material_base = match self.materials.alloc(old.material_count) {
-                Ok(base) => base,
-                Err(error) => {
-                    self.bricks.free(brick_base, old.brick_count);
-                    for reserved in reservations {
-                        self.free_allocation(reserved.new);
-                    }
-                    return Err(error);
-                }
-            };
+            let result = partial
+                .take_brick(&mut self.bricks, old.brick_count)
+                .and_then(|_| partial.take_material(&mut self.materials, old.material_count))
+                .and_then(|_| partial.take_index(&mut self.indices, old.index_count))
+                .and_then(|_| partial.take_density(&mut self.density, old.density_count));
 
-            let index_base = match self.indices.alloc(old.index_count) {
-                Ok(base) => base,
-                Err(error) => {
-                    self.bricks.free(brick_base, old.brick_count);
-                    self.materials.free(material_base, old.material_count);
-                    for reserved in reservations {
-                        self.free_allocation(reserved.new);
-                    }
-                    return Err(error);
-                }
-            };
-
-            let density_base = match self.density.alloc(old.density_count) {
-                Ok(base) => base,
-                Err(error) => {
-                    self.bricks.free(brick_base, old.brick_count);
-                    self.materials.free(material_base, old.material_count);
-                    self.indices.free(index_base, old.index_count);
-                    for reserved in reservations {
-                        self.free_allocation(reserved.new);
-                    }
-                    return Err(error);
-                }
-            };
+            if let Err(error) = result {
+                self.rollback_reservation_attempt(&partial, &reservations);
+                return Err(error);
+            }
 
             reservations.push(CompactionReservation {
                 id: candidate.id,
                 old,
-                new: CellAllocation {
-                    brick_base,
-                    brick_count: old.brick_count,
-                    material_base,
-                    material_count: old.material_count,
-                    index_base,
-                    index_count: old.index_count,
-                    density_base,
-                    density_count: old.density_count,
-                    ring: old.ring,
-                },
+                new: CellAllocation::try_from(partial)?,
             });
         }
 
@@ -234,6 +280,29 @@ impl DeviceAllocator {
                 .free(allocation.density_base, allocation.density_count);
         }
     }
+
+    fn rollback_reservation_attempt(
+        &mut self,
+        partial: &PartialCellAllocation,
+        reservations: &[CompactionReservation],
+    ) {
+        if let Some(slot) = partial.brick {
+            self.bricks.free(slot.base, slot.count);
+        }
+        if let Some(slot) = partial.material {
+            self.materials.free(slot.base, slot.count);
+        }
+        if let Some(slot) = partial.index {
+            self.indices.free(slot.base, slot.count);
+        }
+        if let Some(slot) = partial.density {
+            self.density.free(slot.base, slot.count);
+        }
+        for reservation in reservations {
+            self.free_allocation(reservation.new);
+        }
+    }
+
     pub fn is_fragmented_for(&self, size: usize) -> bool {
         // Fragmented if we have free ranges but ring is still full
         self.bricks.is_fragmented_for(size)
@@ -280,7 +349,6 @@ impl DeviceAllocator {
     }
 
     /// Pre-advances every range allocator so cells and density cells can be admitted without extending capacity.
-
     pub fn reserve_cells(&mut self, cells: usize, density_cells: usize) {
         if cells == 0 {
             return;

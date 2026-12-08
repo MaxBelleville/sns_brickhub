@@ -49,6 +49,8 @@ pub enum AllocationError {
     StaleCandidate(IVec3),
     MissingReservation(IVec3),
     StaleReservation(IVec3),
+    /// A partial cell allocation was missing a required slot before conversion.
+    MissingAllocationSlot,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellGridError {
