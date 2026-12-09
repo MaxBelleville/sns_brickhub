@@ -323,18 +323,20 @@ impl GpuStore {
             }
             // Density is skipped when the consumer never samples it when this particular cell has no GPU density range
             snapshot.ranges.retain(|range| match range.storage {
-                StorageType::Density => self.density_enabled && allocation.get_density_count() > 0,
+                StorageType::Density => {
+                    self.density_enabled && allocation.get_density().count() > 0
+                }
                 _ => true,
             });
             for range in &mut snapshot.ranges {
                 let base = match range.storage {
-                    StorageType::Brick => allocation.get_brick_base(),
+                    StorageType::Brick => allocation.get_brick().base(),
                     // Material destinations are word indices in the GPU mat buffer (two packed 16-bit references per u32 word).
                     StorageType::Material => {
-                        (allocation.get_material_base() + range.from) / MATERIALS_PER_WORD
+                        (allocation.get_material().base() + range.from) / MATERIALS_PER_WORD
                     }
-                    StorageType::Indices => allocation.get_index_base(),
-                    StorageType::Density => allocation.get_density_base(),
+                    StorageType::Indices => allocation.get_index().base(),
+                    StorageType::Density => allocation.get_density().base(),
                 };
                 range.destination = base
                     .checked_add(range.from)

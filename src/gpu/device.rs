@@ -5,7 +5,6 @@ use crate::consts::{
 };
 use sns_helper::prelude::{GpuBuffer, GpuBufferHandle, GpuBufferUsage, GpuDevice, GpuError};
 use std::sync::{Mutex, OnceLock};
-use tracing::info_span;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct BufferGrowthSnapshot {
@@ -19,27 +18,12 @@ pub struct BufferGrowthSnapshot {
 
 static GROWTH_STATS: OnceLock<Mutex<BufferGrowthSnapshot>> = OnceLock::new();
 
-pub fn buffer_growth_snapshot() -> BufferGrowthSnapshot {
-    *GROWTH_STATS
-        .get_or_init(Default::default)
-        .lock()
-        .expect("growth stats lock poisoned")
-}
-
-fn record_growth(kind: &str, old_bytes: u64, new_bytes: u64) {
-    let mut stats = GROWTH_STATS
-        .get_or_init(Default::default)
-        .lock()
-        .expect("growth stats lock poisoned");
-    match kind {
-        "bricks" => stats.brick_growths += 1,
-        "indices" => stats.index_growths += 1,
-        "density" => stats.density_growths += 1,
-        _ => {}
-    }
-    stats.old_bytes = stats.old_bytes.saturating_add(old_bytes);
-    stats.new_bytes = stats.new_bytes.saturating_add(new_bytes);
-    stats.peak_new_bytes = stats.peak_new_bytes.max(new_bytes);
+#[derive(Clone, Copy)]
+pub struct GpuBufferHandles {
+    pub bricks: GpuBufferHandle,
+    pub materials: GpuBufferHandle,
+    pub indices: GpuBufferHandle,
+    pub density: GpuBufferHandle,
 }
 
 #[derive(Default)]
@@ -74,6 +58,7 @@ impl Buffers {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(384)
         };
+
         let density_min = if density_cap == 0 {
             1
         } else {
@@ -126,30 +111,28 @@ impl Buffers {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct GpuBufferHandles {
-    pub bricks: GpuBufferHandle,
-    pub materials: GpuBufferHandle,
-    pub indices: GpuBufferHandle,
-    pub density: GpuBufferHandle,
+pub fn buffer_growth_snapshot() -> BufferGrowthSnapshot {
+    *GROWTH_STATS
+        .get_or_init(Default::default)
+        .lock()
+        .expect("growth stats lock poisoned")
 }
 
-fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a.max(1)
-}
+fn record_growth(kind: &str, old_bytes: u64, new_bytes: u64) {
+    let mut stats = GROWTH_STATS
+        .get_or_init(Default::default)
+        .lock()
+        .expect("growth stats lock poisoned");
 
-fn align_up(value: usize, align: usize) -> usize {
-    let rem = value % align;
-    if rem == 0 {
-        value
-    } else {
-        value.saturating_add(align - rem)
+    match kind {
+        "bricks" => stats.brick_growths += 1,
+        "indices" => stats.index_growths += 1,
+        "density" => stats.density_growths += 1,
+        _ => {}
     }
+    stats.old_bytes = stats.old_bytes.saturating_add(old_bytes);
+    stats.new_bytes = stats.new_bytes.saturating_add(new_bytes);
+    stats.peak_new_bytes = stats.peak_new_bytes.max(new_bytes);
 }
 
 fn ensure_buffer<T>(
@@ -161,11 +144,13 @@ fn ensure_buffer<T>(
     if required == 0 {
         return Ok(());
     }
+
     let usage = GpuBufferUsage {
         storage: true,
         transfer_src: true,
         transfer_dst: true,
     };
+
     let elem_bytes = std::mem::size_of::<T>();
     // These buffers are bound whole entire_buffer by the render passes, so they must stay under wgpu's max_binding`
 
@@ -182,42 +167,12 @@ fn ensure_buffer<T>(
 
         let headroom = (old_cap / 4).max(4096);
         let new_cap = align_up(required.max(old_cap.saturating_add(headroom)), align_elems);
-        if new_cap > max_elements {
-            tracing::warn!(
-                buffer = kind,
-                new_cap,
-                max_elements,
-                "GPU buffer exceeds the whole-buffer binding limit; \
-                 admissions will fail once capacity is exhausted"
-            );
-        }
-        let new_cap = new_cap.min(max_elements);
-        let _span = info_span!(
-            "gpu_buffer_grow",
-            buffer = kind,
-            old_cap,
-            required,
-            new_cap,
-            elem_bytes,
-            new_bytes = new_cap * elem_bytes,
-        )
-        .entered();
 
-        if let Some(completion) = existing.grow(gpu, new_cap, true).map_err(|error| {
-            tracing::warn!(
-                ?error,
-                buffer = kind,
-                old_cap,
-                required,
-                new_cap,
-                elem_bytes,
-                "gpu buffer grow failed",
-            );
-            error
-        })? {
+        let new_cap = new_cap.min(max_elements);
+
+        if let Some(completion) = existing.grow(gpu, new_cap, true).map_err(|error| error)? {
             completion.wait()?;
         }
-        drop(_span);
         record_growth(
             kind,
             (old_cap * elem_bytes) as u64,
@@ -236,18 +191,26 @@ fn ensure_buffer<T>(
         );
 
         let capacity = capacity.min(max_elements);
-        let _span = info_span!(
-            "gpu_buffer_create",
-            buffer = kind,
-            required,
-            capacity,
-            elem_bytes,
-            bytes = capacity * elem_bytes,
-        )
-        .entered();
         *buffer = Some(GpuBuffer::new(gpu, capacity, usage)?);
-        drop(_span);
         record_growth(kind, 0, (capacity * elem_bytes) as u64);
     }
     Ok(())
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value.saturating_add(align - rem)
+    }
 }

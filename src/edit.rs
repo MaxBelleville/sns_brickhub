@@ -8,6 +8,7 @@ use crate::cell::BrickHubCell;
 use crate::consts::{CELL_SIZE, MaterialID};
 use crate::cpu::density::{DensityClassifyOptions, DensityField};
 use bevy_math::{IVec3, UVec3, Vec3};
+use sns_helper::prelude::{oob_range, past_roof};
 
 /// A world-space mutation applicable to one [`Cell`](crate::cell::BrickHubCell).
 /// `apply` returns whether the cell was actually touched; the hub folds that
@@ -67,13 +68,7 @@ impl WorldEdit {
         let last = Vec3::splat(CELL_SIZE as f32 - 1.0);
         let min_local = self.min - origin;
         let max_local = self.max - origin;
-        if min_local.x >= last.x
-            || min_local.y >= last.y
-            || min_local.z >= last.z
-            || max_local.x < 0.0
-            || max_local.y < 0.0
-            || max_local.z < 0.0
-        {
+        if oob_range(min_local.as_ivec3(), max_local.as_ivec3(), last.as_ivec3()) {
             return false;
         }
         let lo = min_local.max(Vec3::ZERO).ceil();
@@ -189,20 +184,18 @@ impl VoxelBoxEdit {
         let origin = cell_id.as_vec3() * size;
         let min_local = self.min - origin;
         let max_local = self.max - origin;
-        if min_local.x >= size
-            || min_local.y >= size
-            || min_local.z >= size
-            || max_local.x < 0.0
-            || max_local.y < 0.0
-            || max_local.z < 0.0
-        {
+        if oob_range(
+            min_local.as_ivec3(),
+            max_local.as_ivec3(),
+            IVec3::splat(size as i32),
+        ) {
             return;
         }
 
         let edge = Vec3::splat(size - 1.0);
         let lo = min_local.max(Vec3::ZERO).min(edge).ceil().as_uvec3();
         let hi = max_local.max(Vec3::ZERO).min(edge).floor().as_uvec3();
-        if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+        if past_roof(lo.as_ivec3(), hi.as_ivec3()) {
             return;
         }
         let material = if self.voxel_mesh_flags {

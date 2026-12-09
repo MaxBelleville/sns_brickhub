@@ -58,8 +58,7 @@ pub mod prelude {
     pub use crate::gpu::allocators::CellAllocation;
     pub use crate::gpu::device::{BufferGrowthSnapshot, GpuBufferHandles, buffer_growth_snapshot};
     pub use crate::gpu::grid::{
-        CellDescriptor, CellGridBounds, CellGridTable, serialize_cell_allocation,
-        serialize_cell_allocations,
+        CellGridBounds, CellGridTable, serialize_cell_allocation, serialize_cell_allocations,
     };
     pub use crate::gpu::scheduler::MigrationBuffer;
     pub use crate::palette::{MaterialPalette, PaletteMaterials};

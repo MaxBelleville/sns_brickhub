@@ -318,63 +318,63 @@ impl DeviceScheduler {
 
 impl GpuMigrationTask {
     pub fn resolve(self) -> Result<ResolvedMigration, MigrationResolveError> {
-        let brick_count = self.old_alloc.get_brick_count();
+        let brick_count = self.old_alloc.get_brick().count();
 
-        if self.new_alloc.get_brick_count() != brick_count {
+        if self.new_alloc.get_brick().count() != brick_count {
             return Err(MigrationResolveError {
                 id: self.id,
                 key: self.key,
                 buffer: MigrationBuffer::Bricks,
                 old_count: brick_count,
-                new_count: self.new_alloc.get_brick_count(),
+                new_count: self.new_alloc.get_brick().count(),
             });
         }
-        let index_count = self.old_alloc.get_index_count();
+        let index_count = self.old_alloc.get_index().count();
 
-        if self.new_alloc.get_index_count() != index_count {
+        if self.new_alloc.get_index().count() != index_count {
             return Err(MigrationResolveError {
                 id: self.id,
                 key: self.key,
                 buffer: MigrationBuffer::Indices,
                 old_count: index_count,
-                new_count: self.new_alloc.get_index_count(),
+                new_count: self.new_alloc.get_index().count(),
             });
         }
-        let density_count = self.old_alloc.get_density_count();
+        let density_count = self.old_alloc.get_density().count();
 
-        if self.new_alloc.get_density_count() != density_count {
+        if self.new_alloc.get_density().count() != density_count {
             return Err(MigrationResolveError {
                 id: self.id,
                 key: self.key,
                 buffer: MigrationBuffer::Density,
                 old_count: density_count,
-                new_count: self.new_alloc.get_density_count(),
+                new_count: self.new_alloc.get_density().count(),
             });
         }
         Ok(ResolvedMigration {
             id: self.id,
             key: self.key,
             bricks: BufferCopy {
-                src_offset: self.old_alloc.get_brick_base(),
-                dst_offset: self.new_alloc.get_brick_base(),
-                len: self.old_alloc.get_brick_count(),
+                src_offset: self.old_alloc.get_brick().base(),
+                dst_offset: self.new_alloc.get_brick().base(),
+                len: self.old_alloc.get_brick().count(),
             },
             // Material reservations hold whole cells of 16-bit elements, so
             // the word conversion is an exact halving.
             materials: BufferCopy {
-                src_offset: self.old_alloc.get_material_base() / MATERIALS_PER_WORD,
-                dst_offset: self.new_alloc.get_material_base() / MATERIALS_PER_WORD,
-                len: self.old_alloc.get_material_count() / MATERIALS_PER_WORD,
+                src_offset: self.old_alloc.get_material().base() / MATERIALS_PER_WORD,
+                dst_offset: self.new_alloc.get_material().base() / MATERIALS_PER_WORD,
+                len: self.old_alloc.get_material().count() / MATERIALS_PER_WORD,
             },
             indices: BufferCopy {
-                src_offset: self.old_alloc.get_index_base(),
-                dst_offset: self.new_alloc.get_index_base(),
-                len: self.old_alloc.get_index_count(),
+                src_offset: self.old_alloc.get_index().base(),
+                dst_offset: self.new_alloc.get_index().base(),
+                len: self.old_alloc.get_index().count(),
             },
             density: BufferCopy {
-                src_offset: self.old_alloc.get_density_base(),
-                dst_offset: self.new_alloc.get_density_base(),
-                len: self.old_alloc.get_density_count(),
+                src_offset: self.old_alloc.get_density().base(),
+                dst_offset: self.new_alloc.get_density().base(),
+                len: self.old_alloc.get_density().count(),
             },
         })
     }

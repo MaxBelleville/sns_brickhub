@@ -1,14 +1,18 @@
 use bevy_math::*;
 
 use crate::{
-    consts::{BRICKS_PER_BRICKMAP, DENSITY_WORDS_PER_CELL, INDEX_WORDS_PER_CELL, VOXELS_PER_BRICK},
-    error::AllocationError,
+    consts::{
+        BRICKS_PER_BRICKMAP, CELL_DENSITY_HEADER_WORD, CELL_DENSITY_WORD, CELL_DESCRIPTOR_ID_WORD,
+        CELL_DESCRIPTOR_WORDS, CELL_DIMENSIONS_WORD, CELL_INDEX_WORD, CELL_MATERIAL_WORD,
+        CELL_OFFSET_WORD, DENSITY_WORDS_PER_CELL, INDEX_WORDS_PER_CELL, VOXELS_PER_BRICK,
+    },
+    error::{AllocationError, CellGridError, word_value},
 };
 
 use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Allocation {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Allocation {
     base: usize,
     count: usize,
 }
@@ -16,6 +20,12 @@ struct Allocation {
 impl Allocation {
     fn new(base: usize, count: usize) -> Self {
         Self { base, count }
+    }
+    pub fn base(&self) -> usize {
+        self.base
+    }
+    pub fn count(&self) -> usize {
+        self.count
     }
 }
 /// In-flight allocation state for a cell admission or a compaction relocation.
@@ -35,8 +45,7 @@ impl PartialCellAllocation {
         allocator: &mut RangeAllocator,
         count: usize,
     ) -> Result<(), AllocationError> {
-        let base = allocator.alloc(count)?;
-        self.brick = Some(Allocation::new(base, count));
+        self.brick = Some(allocator.alloc(count)?);
         Ok(())
     }
 
@@ -45,8 +54,7 @@ impl PartialCellAllocation {
         allocator: &mut RangeAllocator,
         count: usize,
     ) -> Result<(), AllocationError> {
-        let base = allocator.alloc(count)?;
-        self.material = Some(Allocation::new(base, count));
+        self.material = Some(allocator.alloc(count)?);
         Ok(())
     }
 
@@ -55,8 +63,7 @@ impl PartialCellAllocation {
         allocator: &mut RangeAllocator,
         count: usize,
     ) -> Result<(), AllocationError> {
-        let base = allocator.alloc(count)?;
-        self.index = Some(Allocation::new(base, count));
+        self.index = Some(allocator.alloc(count)?);
         Ok(())
     }
 
@@ -69,8 +76,8 @@ impl PartialCellAllocation {
             // A zero-sized density field is absent; there is nothing to reserve.
             return Ok(());
         }
-        let base = allocator.alloc(count)?;
-        self.density = Some(Allocation::new(base, count));
+
+        self.density = Some(allocator.alloc(count)?);
         Ok(())
     }
 }
@@ -91,16 +98,64 @@ impl TryFrom<PartialCellAllocation> for CellAllocation {
         let density = partial.density;
 
         Ok(CellAllocation {
-            brick_base: brick.base,
-            brick_count: brick.count,
-            material_base: material.base,
-            material_count: material.count,
-            index_base: index.base,
-            index_count: index.count,
-            density_base: density.map_or(0, |slot| slot.base),
-            density_count: density.map_or(0, |slot| slot.count),
+            brick,
+            material,
+            index,
+            density: density.unwrap_or(Allocation::new(0, 0)),
             ring: partial.ring,
         })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CellAllocation {
+    brick: Allocation,
+    material: Allocation,
+    index: Allocation,
+    density: Allocation,
+    ring: u8,
+}
+impl CellAllocation {
+    pub fn get_brick(&self) -> &Allocation {
+        &self.brick
+    }
+
+    pub fn get_material(&self) -> &Allocation {
+        &self.material
+    }
+
+    pub fn get_index(&self) -> &Allocation {
+        &self.index
+    }
+
+    pub fn get_density(&self) -> &Allocation {
+        &self.density
+    }
+    pub fn get_ring(&self) -> u8 {
+        self.ring
+    }
+    pub fn validate_words(&self) -> Result<(), CellGridError> {
+        word_value(self.brick.base())?;
+        word_value(self.brick.count())?;
+        word_value(self.material.base())?;
+        word_value(self.index.base())?;
+        word_value(self.density.base())?;
+        word_value(self.density.count())?;
+        Ok(())
+    }
+
+    pub fn descriptor_words(&self, id: IVec3) -> [u32; CELL_DESCRIPTOR_WORDS] {
+        let mut words = [0u32; CELL_DESCRIPTOR_WORDS];
+        for (offset, coord) in [id.x, id.y, id.z].into_iter().enumerate() {
+            words[CELL_DESCRIPTOR_ID_WORD + offset] = coord as u32;
+        }
+        words[CELL_DIMENSIONS_WORD] = self.brick.base() as u32;
+        words[CELL_MATERIAL_WORD] = self.material.base() as u32;
+        words[CELL_INDEX_WORD] = self.index.base() as u32;
+        words[CELL_OFFSET_WORD] = self.brick.count() as u32;
+        words[CELL_DENSITY_HEADER_WORD] = self.density.base() as u32;
+        words[CELL_DENSITY_WORD] = self.density.count() as u32;
+        words
     }
 }
 
@@ -172,10 +227,10 @@ impl DeviceAllocator {
             };
 
             let result = partial
-                .take_brick(&mut self.bricks, old.brick_count)
-                .and_then(|_| partial.take_material(&mut self.materials, old.material_count))
-                .and_then(|_| partial.take_index(&mut self.indices, old.index_count))
-                .and_then(|_| partial.take_density(&mut self.density, old.density_count));
+                .take_brick(&mut self.bricks, old.brick.count())
+                .and_then(|_| partial.take_material(&mut self.materials, old.material.count()))
+                .and_then(|_| partial.take_index(&mut self.indices, old.index.count()))
+                .and_then(|_| partial.take_density(&mut self.density, old.density.count()));
 
             if let Err(error) = result {
                 self.rollback_reservation_attempt(&partial, &reservations);
@@ -266,18 +321,12 @@ impl DeviceAllocator {
     }
 
     fn free_allocation(&mut self, allocation: CellAllocation) {
-        self.bricks
-            .free(allocation.brick_base, allocation.brick_count);
+        self.bricks.free(allocation.brick);
+        self.materials.free(allocation.material);
+        self.indices.free(allocation.index);
 
-        self.materials
-            .free(allocation.material_base, allocation.material_count);
-
-        self.indices
-            .free(allocation.index_base, allocation.index_count);
-
-        if allocation.density_count > 0 {
-            self.density
-                .free(allocation.density_base, allocation.density_count);
+        if allocation.density.count() > 0 {
+            self.density.free(allocation.density);
         }
     }
 
@@ -287,16 +336,16 @@ impl DeviceAllocator {
         reservations: &[CompactionReservation],
     ) {
         if let Some(slot) = partial.brick {
-            self.bricks.free(slot.base, slot.count);
+            self.bricks.free(slot);
         }
         if let Some(slot) = partial.material {
-            self.materials.free(slot.base, slot.count);
+            self.materials.free(slot);
         }
         if let Some(slot) = partial.index {
-            self.indices.free(slot.base, slot.count);
+            self.indices.free(slot);
         }
         if let Some(slot) = partial.density {
-            self.density.free(slot.base, slot.count);
+            self.density.free(slot);
         }
         for reservation in reservations {
             self.free_allocation(reservation.new);
@@ -359,8 +408,8 @@ impl DeviceAllocator {
                 return;
             }
             let count = per_cell.saturating_mul(cells);
-            if let Ok(base) = range.alloc(count) {
-                range.free(base, count);
+            if let Ok(alloc) = range.alloc(count) {
+                range.free(alloc);
             }
         };
 
@@ -370,8 +419,8 @@ impl DeviceAllocator {
 
         if density_cells > 0 {
             let count = DENSITY_WORDS_PER_CELL.saturating_mul(density_cells);
-            if let Ok(base) = self.density.alloc(count) {
-                self.density.free(base, count);
+            if let Ok(alloc) = self.density.alloc(count) {
+                self.density.free(alloc);
             }
         }
     }
@@ -402,13 +451,13 @@ impl DeviceAllocator {
 #[derive(Default)]
 pub struct RangeAllocator {
     next: usize,
-    free: Vec<FreeRange>,
+    free: Vec<Allocation>,
 }
 
 impl RangeAllocator {
-    pub fn alloc(&mut self, count: usize) -> Result<usize, AllocationError> {
+    pub fn alloc(&mut self, count: usize) -> Result<Allocation, AllocationError> {
         if let Some((idx, range)) = self.free.iter().enumerate().find(|(_, r)| r.count >= count) {
-            let base = range.base;
+            let free_alloc = *range;
 
             if range.count == count {
                 self.free.swap_remove(idx);
@@ -417,7 +466,7 @@ impl RangeAllocator {
                 self.free[idx].count -= count;
             }
 
-            return Ok(base);
+            return Ok(free_alloc);
         }
 
         let base = self.next;
@@ -425,14 +474,14 @@ impl RangeAllocator {
             .next
             .checked_add(count)
             .ok_or(AllocationError::CapacityOverflow)?;
-        Ok(base)
+        Ok(Allocation { base, count })
     }
-    pub fn free(&mut self, base: usize, count: usize) {
-        self.free.push(FreeRange { base, count });
+    pub fn free(&mut self, alloc: Allocation) {
+        self.free.push(alloc);
         self.free.sort_by_key(|r| r.base);
 
         // Merge contiguous ranges
-        let mut merged: Vec<FreeRange> = Vec::with_capacity(self.free.len());
+        let mut merged: Vec<Allocation> = Vec::with_capacity(self.free.len());
         for r in self.free.drain(..) {
             if let Some(last) = merged.last_mut() {
                 if last.base + last.count == r.base {
@@ -459,54 +508,6 @@ impl RangeAllocator {
 
     pub fn is_fragmented_for(&self, size: usize) -> bool {
         self.total_free() >= size && self.largest_free_block() < size
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CellAllocation {
-    brick_base: usize,
-    brick_count: usize,
-
-    material_base: usize,
-    material_count: usize,
-
-    index_base: usize,
-    index_count: usize,
-
-    density_base: usize,
-    density_count: usize,
-    ring: u8,
-}
-impl CellAllocation {
-    pub fn get_brick_base(&self) -> usize {
-        self.brick_base
-    }
-
-    pub fn get_material_base(&self) -> usize {
-        self.material_base
-    }
-
-    pub fn get_index_base(&self) -> usize {
-        self.index_base
-    }
-
-    pub fn get_density_base(&self) -> usize {
-        self.density_base
-    }
-    pub fn get_ring(&self) -> u8 {
-        self.ring
-    }
-    pub fn get_brick_count(&self) -> usize {
-        self.brick_count
-    }
-    pub fn get_material_count(&self) -> usize {
-        self.material_count
-    }
-    pub fn get_index_count(&self) -> usize {
-        self.index_count
-    }
-    pub fn get_density_count(&self) -> usize {
-        self.density_count
     }
 }
 
@@ -549,9 +550,4 @@ impl CompactionCandidate {
             old_alloc: alloc.clone(),
         }
     }
-}
-
-struct FreeRange {
-    base: usize,
-    count: usize,
 }

@@ -134,3 +134,7 @@ impl From<CellAccessError> for BrickHubError {
         Self::CellAccess(error)
     }
 }
+
+pub fn word_value(value: usize) -> Result<u32, CellGridError> {
+    u32::try_from(value).map_err(|_| CellGridError::WordValueOutOfRange)
+}
