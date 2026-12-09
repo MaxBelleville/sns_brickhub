@@ -51,16 +51,58 @@ impl BrickHubCell {
         Self::default()
     }
 
+    pub fn insert(&mut self, voxel: UVec3, material: MaterialID) {
+        let events = self.map.insert(voxel, material);
+        for event in events {
+            self.apply_event(event);
+        }
+    }
+    pub fn remove(&mut self, voxel: UVec3) {
+        let events = self.map.remove(voxel);
+
+        for event in events {
+            self.apply_event(event);
+        }
+    }
+
+    fn apply_event(&mut self, event: map::BrickEditEvent) {
+        match event {
+            map::BrickEditEvent::BrickAllocated { brick_index } => {
+                self.delta.register(StorageType::Indices, brick_index);
+                self.delta.register(StorageType::Brick, brick_index);
+            }
+
+            map::BrickEditEvent::MaterialBlockAllocated { base } => {
+                self.delta.register_range(
+                    StorageType::Material,
+                    base as usize,
+                    base as usize + VOXELS_PER_BRICK,
+                );
+            }
+
+            map::BrickEditEvent::VoxelMaterialChanged { index } => {
+                self.delta.register(StorageType::Material, index);
+            }
+
+            map::BrickEditEvent::BrickBecameEmpty { brick_index } => {
+                self.delta.register(StorageType::Brick, brick_index);
+                self.delta.register(StorageType::Indices, brick_index);
+            }
+        }
+    }
+
     pub fn solid(material: MaterialID) -> Self {
         let mut cell = Self::default();
         cell.map.fill_solid(material);
         cell.delta
             .register_range(StorageType::Brick, 0, BRICKS_PER_BRICKMAP);
+
         cell.delta.register_range(
             StorageType::Material,
             0,
             BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK,
         );
+
         cell.delta
             .register_range(StorageType::Indices, 0, INDEX_WORDS_PER_CELL);
         cell.delta
@@ -81,6 +123,7 @@ impl BrickHubCell {
             cell.delta
                 .register_range(StorageType::Material, 0, ranges.material_count);
         }
+
         cell.delta
             .register_range(StorageType::Density, 0, DENSITY_WORDS_PER_CELL);
         cell
@@ -95,8 +138,10 @@ impl BrickHubCell {
         let ranges = self.map.build_from_density(sample, material, options);
         self.delta
             .register_range(StorageType::Indices, 0, INDEX_WORDS_PER_CELL);
+
         self.delta
             .register_range(StorageType::Density, 0, DENSITY_WORDS_PER_CELL);
+
         if ranges.brick_count > 0 {
             self.delta
                 .register_range(StorageType::Brick, 0, ranges.brick_count);
@@ -228,6 +273,7 @@ impl BrickHubCell {
             .register_range(StorageType::Indices, 0, INDEX_WORDS_PER_CELL);
         self.delta
             .register_range(StorageType::Density, 0, DENSITY_WORDS_PER_CELL);
+
         if ranges.brick_count > 0 {
             self.delta
                 .register_range(StorageType::Brick, 0, ranges.brick_count);
@@ -238,6 +284,7 @@ impl BrickHubCell {
 
     pub fn layered(layers: &[(Range<u32>, MaterialID)]) -> Result<Self, CellBuildError> {
         let mut materials_by_y = [None; CELL_SIZE];
+
         for (index, (range, material)) in layers.iter().enumerate() {
             if range.start >= range.end || range.end > CELL_SIZE as u32 {
                 return Err(CellBuildError::InvalidLayerRange);
@@ -249,16 +296,10 @@ impl BrickHubCell {
             }
             materials_by_y[range.start as usize..range.end as usize].fill(Some(*material));
         }
+
         Ok(Self::from_voxel_sampler(|voxel| {
             materials_by_y[voxel.y as usize]
         }))
-    }
-
-    pub fn insert(&mut self, voxel: UVec3, material: MaterialID) {
-        let events = self.map.insert(voxel, material);
-        for event in events {
-            self.apply_event(event);
-        }
     }
 
     pub fn set_voxel_mesh_flag(&mut self, voxel: UVec3, enabled: bool) -> bool {
@@ -274,40 +315,6 @@ impl BrickHubCell {
         };
         self.delta.register(StorageType::Material, offset);
         true
-    }
-
-    pub fn remove(&mut self, voxel: UVec3) {
-        let events = self.map.remove(voxel);
-
-        for event in events {
-            self.apply_event(event);
-        }
-    }
-
-    fn apply_event(&mut self, event: map::BrickEditEvent) {
-        match event {
-            map::BrickEditEvent::BrickAllocated { brick_index } => {
-                self.delta.register(StorageType::Indices, brick_index);
-                self.delta.register(StorageType::Brick, brick_index);
-            }
-
-            map::BrickEditEvent::MaterialBlockAllocated { base } => {
-                self.delta.register_range(
-                    StorageType::Material,
-                    base as usize,
-                    base as usize + VOXELS_PER_BRICK,
-                );
-            }
-
-            map::BrickEditEvent::VoxelMaterialChanged { index } => {
-                self.delta.register(StorageType::Material, index);
-            }
-
-            map::BrickEditEvent::BrickBecameEmpty { brick_index } => {
-                self.delta.register(StorageType::Brick, brick_index);
-                self.delta.register(StorageType::Indices, brick_index);
-            }
-        }
     }
 
     pub fn map(&self) -> &map::BrickMap {

@@ -155,14 +155,6 @@ impl CellGridTable {
         })
     }
 
-    pub fn bounds(&self) -> CellGridBounds {
-        self.bounds
-    }
-
-    pub fn count(&self) -> usize {
-        self.allocations.len()
-    }
-
     pub fn insert_cell(
         &mut self,
         id: IVec3,
@@ -179,6 +171,14 @@ impl CellGridTable {
         self.grid[grid_index] = allocation_index;
         self.allocations.push((id, allocation));
         Ok(())
+    }
+
+    pub fn bounds(&self) -> CellGridBounds {
+        self.bounds
+    }
+
+    pub fn count(&self) -> usize {
+        self.allocations.len()
     }
 
     pub fn to_words(&self) -> Result<Vec<u32>, CellGridError> {

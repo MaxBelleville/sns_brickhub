@@ -14,6 +14,16 @@ use scheduler::DeviceScheduler;
 use sns_helper::prelude::{GpuCompletion, GpuDevice, GpuError};
 use std::collections::HashSet;
 
+pub(crate) struct FlushOutcome {
+    pub(crate) restore_snapshots: Vec<CellUploadSnapshot>,
+    pub(crate) error: Option<BrickHubError>,
+}
+
+struct PendingCompaction {
+    reservations: Vec<CompactionReservation>,
+    completions: Vec<Box<dyn GpuCompletion>>,
+}
+
 pub(crate) struct GpuStore {
     buffers: Buffers,
     allocator: DeviceAllocator,
@@ -32,11 +42,6 @@ impl Default for GpuStore {
             density_enabled: true,
         }
     }
-}
-
-struct PendingCompaction {
-    reservations: Vec<CompactionReservation>,
-    completions: Vec<Box<dyn GpuCompletion>>,
 }
 
 impl GpuStore {
@@ -81,6 +86,7 @@ impl GpuStore {
         {
             return Ok(false);
         }
+
         if !self.scheduler.cell_is_idle(key)? {
             return Ok(false);
         }
@@ -95,11 +101,9 @@ impl GpuStore {
     }
 
     pub(crate) fn ensure_capacity(&mut self, gpu: &dyn GpuDevice) -> Result<(), BrickHubError> {
-        let _span = tracing::info_span!("gpu_ensure_capacity").entered();
         self.buffers.ensure_capacity(
             gpu,
             self.allocator.brick_capacity(),
-            // The GPU materials buffer packs two 16-bit references per u32 word, so the capacity reservation halves.
             self.allocator
                 .material_capacity()
                 .div_ceil(MATERIALS_PER_WORD),
@@ -112,7 +116,7 @@ impl GpuStore {
         )?;
 
         gpu.flush_retired_buffers()?;
-        drop(_span);
+
         Ok(())
     }
 
@@ -122,7 +126,6 @@ impl GpuStore {
         cells: &CellStore,
         gpu: &dyn GpuDevice,
     ) -> FlushOutcome {
-        let _span = tracing::info_span!("gpu_flush_snapshots", cells = snapshots.len()).entered();
         let mut first_error = None;
         let mut blocked_cells = HashSet::new();
 
@@ -140,6 +143,7 @@ impl GpuStore {
 
         let mut upload_snapshots = Vec::with_capacity(snapshots.len());
         let mut restore_snapshots = Vec::new();
+
         for snapshot in snapshots {
             let idle = match self.scheduler.cell_is_idle(snapshot.key) {
                 Ok(idle) => idle,
@@ -148,6 +152,7 @@ impl GpuStore {
                     false
                 }
             };
+
             if blocked_cells.contains(&snapshot.id) || !idle {
                 restore_snapshots.push(snapshot);
             } else if !snapshot.ranges.is_empty() {
@@ -155,7 +160,6 @@ impl GpuStore {
             }
         }
 
-        let _bind_span = tracing::info_span!("gpu_bind_destinations").entered();
         if let Err(error) = self.bind_snapshot_destinations(&mut upload_snapshots, cells) {
             first_error.get_or_insert(error);
             restore_snapshots.extend(upload_snapshots);
@@ -165,9 +169,6 @@ impl GpuStore {
             };
         }
 
-        drop(_bind_span);
-        let _upload_span =
-            tracing::info_span!("gpu_delta_uploads", cells = upload_snapshots.len()).entered();
         if let Err(error) =
             self.scheduler
                 .execute_delta_uploads(&upload_snapshots, cells, &self.buffers, gpu)
@@ -175,8 +176,7 @@ impl GpuStore {
             first_error.get_or_insert(error.into());
             restore_snapshots.extend(upload_snapshots);
         }
-        drop(_upload_span);
-        drop(_span);
+
         FlushOutcome {
             restore_snapshots,
             error: first_error,
@@ -201,6 +201,7 @@ impl GpuStore {
         if let Some(pending) = self.compaction_pending.take() {
             let mut all_complete = true;
             let mut completion_error = None;
+
             for completion in &pending.completions {
                 match completion.is_complete() {
                     Ok(true) => {}
@@ -220,6 +221,7 @@ impl GpuStore {
                     uncertain_cells: pending.reservations.iter().map(|r| r.id()).collect(),
                 });
             }
+
             if all_complete {
                 self.allocator
                     .commit_compaction(&pending.reservations)
@@ -252,6 +254,7 @@ impl GpuStore {
                 .map_err(|error| CompactionFailure::safe(BrickHubError::Allocation(error)))?;
             return Err(CompactionFailure::safe(error));
         }
+
         for reservation in &reservations {
             let Some(key) = cells.cell_key(reservation.id()) else {
                 self.allocator
@@ -261,12 +264,14 @@ impl GpuStore {
                     reservation.id(),
                 )));
             };
+
             self.scheduler.enqueue_migration_for_key(reservation, key);
         }
 
         if let Err(error) = self.scheduler.resolve_migrations() {
             let cleanup = self.allocator.cancel_compaction(&reservations);
             cleanup.map_err(|error| CompactionFailure::safe(BrickHubError::Allocation(error)))?;
+
             return Err(CompactionFailure::safe(BrickHubError::MigrationResolve(
                 error,
             )));
@@ -318,6 +323,7 @@ impl GpuStore {
             let Some(allocation) = self.allocator.get(snapshot.id) else {
                 return Err(BrickHubError::MissingAllocation(snapshot.id));
             };
+
             if !cells.is_resident_key(snapshot.key) {
                 return Err(BrickHubError::CellEvicting(snapshot.id));
             }
@@ -338,6 +344,7 @@ impl GpuStore {
                     StorageType::Indices => allocation.get_index().base(),
                     StorageType::Density => allocation.get_density().base(),
                 };
+
                 range.destination = base
                     .checked_add(range.from)
                     .ok_or(BrickHubError::Gpu(GpuError::CapacityOverflow))?;
@@ -354,16 +361,20 @@ impl GpuStore {
         if self.compaction_pending.is_some() {
             return Ok(None);
         }
+
         if !self.allocator.is_fragmented_for(BRICKS_PER_BRICKMAP) {
             return Ok(None);
         }
+
         let candidates = self.allocator.select_compaction_candidates(ring);
         let mut eligible = Vec::with_capacity(candidates.len());
+
         for candidate in candidates {
             let id = candidate.get_id();
             if cells.has_pending_eviction(id) {
                 continue;
             }
+
             let Some(key) = cells.cell_key(id) else {
                 continue;
             };
@@ -373,17 +384,14 @@ impl GpuStore {
                 Err(error) => return Err(BrickHubError::Gpu(error)),
             }
         }
+
         if eligible.is_empty() {
             return Ok(None);
         }
+
         self.allocator
             .reserve_compaction(&eligible)
             .map(Some)
             .map_err(BrickHubError::Allocation)
     }
-}
-
-pub(crate) struct FlushOutcome {
-    pub(crate) restore_snapshots: Vec<CellUploadSnapshot>,
-    pub(crate) error: Option<BrickHubError>,
 }

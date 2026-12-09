@@ -1,5 +1,5 @@
 use super::{allocators, device};
-use sns_helper::prelude::{GpuCompletion, GpuDevice, GpuError, Range};
+use sns_helper::prelude::{GpuBuffer, GpuCompletion, GpuDevice, GpuError, Range};
 use std::collections::HashSet;
 
 use crate::{
@@ -121,14 +121,13 @@ impl DeviceScheduler {
             for range in &snapshot.ranges {
                 let dest = range.destination;
                 let rng = Range::new(range.from, range.to);
+
                 let result = match range.storage {
                     StorageType::Brick => {
                         let slice = cell.map().get_brick(rng);
                         buffers.bricks().upload_range(gpu, dest, slice)
                     }
-                    // `dest` is a word index (two packed 16-bit references per
-                    // u32 word); `bind_snapshot_destinations` already converted
-                    // the element destination.
+                    // `dest` is a word index (two packed 16-bit references per u32 word); element dest already covered.
                     StorageType::Material => {
                         let words = cell
                             .map()
@@ -147,20 +146,6 @@ impl DeviceScheduler {
                 match result {
                     Ok(token) => completions.push((snapshot.key, token)),
                     Err(error) => {
-                        let storage = match range.storage {
-                            crate::cpu::StorageType::Brick => "brick",
-                            crate::cpu::StorageType::Material => "material",
-                            crate::cpu::StorageType::Indices => "indices",
-                            crate::cpu::StorageType::Density => "density",
-                        };
-                        tracing::warn!(
-                            ?error,
-                            storage,
-                            dest = range.destination,
-                            from = range.from,
-                            to = range.to,
-                            "delta upload failed",
-                        );
                         submission_error = Some(error);
                         break 'snapshots;
                     }
@@ -219,89 +204,49 @@ impl DeviceScheduler {
             if submission_error.is_some() {
                 break;
             }
-            let brick_copy = buffers.bricks().copy_from(
+
+            if let Err(submit) = submit_copy(
                 gpu,
                 buffers.bricks(),
-                migration.bricks.src_offset,
-                migration.bricks.dst_offset,
-                migration.bricks.len,
-            );
-            match brick_copy {
-                Ok(token) => {
-                    any_submitted = true;
-                    completions.push(token);
-                }
-                Err(error) => {
-                    submission_error = Some(error);
-                    break;
-                }
-            }
-            if submission_error.is_some() {
+                migration.bricks,
+                &mut completions,
+                &mut any_submitted,
+            ) {
+                submission_error = Some(submit);
                 break;
             }
-            let material_copy = buffers.materials().copy_from(
+
+            if let Err(submit) = submit_copy(
                 gpu,
                 buffers.materials(),
-                migration.materials.src_offset,
-                migration.materials.dst_offset,
-                migration.materials.len,
-            );
-
-            match material_copy {
-                Ok(token) => {
-                    any_submitted = true;
-                    completions.push(token);
-                }
-                Err(error) => {
-                    submission_error = Some(error);
-                    break;
-                }
-            }
-
-            if submission_error.is_some() {
+                migration.materials,
+                &mut completions,
+                &mut any_submitted,
+            ) {
+                submission_error = Some(submit);
                 break;
             }
 
-            let index_copy = buffers.indices().copy_from(
+            if let Err(submit) = submit_copy(
                 gpu,
                 buffers.indices(),
-                migration.indices.src_offset,
-                migration.indices.dst_offset,
-                migration.indices.len,
-            );
-
-            match index_copy {
-                Ok(token) => {
-                    any_submitted = true;
-                    completions.push(token);
-                }
-                Err(error) => {
-                    submission_error = Some(error);
-                    break;
-                }
-            }
-
-            if submission_error.is_some() {
+                migration.indices,
+                &mut completions,
+                &mut any_submitted,
+            ) {
+                submission_error = Some(submit);
                 break;
             }
 
-            let density_copy = buffers.density().copy_from(
+            if let Err(submit) = submit_copy(
                 gpu,
                 buffers.density(),
-                migration.density.src_offset,
-                migration.density.dst_offset,
-                migration.density.len,
-            );
-
-            match density_copy {
-                Ok(token) => {
-                    any_submitted = true;
-                    completions.push(token);
-                }
-                Err(error) => {
-                    submission_error = Some(error);
-                    break;
-                }
+                migration.density,
+                &mut completions,
+                &mut any_submitted,
+            ) {
+                submission_error = Some(submit);
+                break;
             }
         }
         if let Some(error) = submission_error {
@@ -318,39 +263,30 @@ impl DeviceScheduler {
 
 impl GpuMigrationTask {
     pub fn resolve(self) -> Result<ResolvedMigration, MigrationResolveError> {
-        let brick_count = self.old_alloc.get_brick().count();
+        self.validate_alloc(
+            self.old_alloc.get_brick().count(),
+            self.new_alloc.get_brick().count(),
+            MigrationBuffer::Bricks,
+        )?;
 
-        if self.new_alloc.get_brick().count() != brick_count {
-            return Err(MigrationResolveError {
-                id: self.id,
-                key: self.key,
-                buffer: MigrationBuffer::Bricks,
-                old_count: brick_count,
-                new_count: self.new_alloc.get_brick().count(),
-            });
-        }
-        let index_count = self.old_alloc.get_index().count();
+        self.validate_alloc(
+            self.old_alloc.get_index().count(),
+            self.new_alloc.get_index().count(),
+            MigrationBuffer::Indices,
+        )?;
 
-        if self.new_alloc.get_index().count() != index_count {
-            return Err(MigrationResolveError {
-                id: self.id,
-                key: self.key,
-                buffer: MigrationBuffer::Indices,
-                old_count: index_count,
-                new_count: self.new_alloc.get_index().count(),
-            });
-        }
-        let density_count = self.old_alloc.get_density().count();
+        self.validate_alloc(
+            self.old_alloc.get_material().count(),
+            self.new_alloc.get_material().count(),
+            MigrationBuffer::Materials,
+        )?;
 
-        if self.new_alloc.get_density().count() != density_count {
-            return Err(MigrationResolveError {
-                id: self.id,
-                key: self.key,
-                buffer: MigrationBuffer::Density,
-                old_count: density_count,
-                new_count: self.new_alloc.get_density().count(),
-            });
-        }
+        self.validate_alloc(
+            self.old_alloc.get_density().count(),
+            self.new_alloc.get_density().count(),
+            MigrationBuffer::Density,
+        )?;
+
         Ok(ResolvedMigration {
             id: self.id,
             key: self.key,
@@ -377,5 +313,43 @@ impl GpuMigrationTask {
                 len: self.old_alloc.get_density().count(),
             },
         })
+    }
+
+    fn validate_alloc(
+        &self,
+        old_count: usize,
+        new_count: usize,
+        buffer: MigrationBuffer,
+    ) -> Result<(), MigrationResolveError> {
+        if old_count != new_count {
+            return Err(MigrationResolveError {
+                id: self.id,
+                key: self.key,
+                buffer,
+                old_count,
+                new_count,
+            });
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn submit_copy<T>(
+    gpu: &dyn GpuDevice,
+    buffer: &GpuBuffer<T>,
+    copy: BufferCopy,
+    completions: &mut Vec<Box<dyn GpuCompletion>>,
+    any_submitted: &mut bool,
+) -> Result<(), GpuError> {
+    let buff_result = buffer.copy_range(gpu, copy.src_offset, copy.dst_offset, copy.len);
+
+    match buff_result {
+        Ok(token) => {
+            *any_submitted = true;
+            completions.push(token);
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
 }
