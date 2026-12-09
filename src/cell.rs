@@ -1,6 +1,6 @@
 use crate::consts::{
-    BRICKS_PER_BRICKMAP, CELL_SIZE, DENSITY_CORNERS_PER_AXIS, DENSITY_WORDS_PER_CELL,
-    INDEX_WORDS_PER_CELL, MaterialID, VOXELS_PER_BRICK,
+    CELL_SIZE, DENSITY_CORNERS_PER_AXIS, DENSITY_WORDS_PER_CELL, INDEX_WORDS_PER_CELL, MaterialID,
+    SECTOR_MASK_WORD_OFFSET, SECTOR_MASK_WORDS_PER_CELL, VOXELS_PER_BRICK,
 };
 use crate::cpu::density::{DensityClassifyOptions, DensityField};
 use crate::cpu::material::{voxel_mesh_flag, with_voxel_mesh_flag};
@@ -13,6 +13,13 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Point-in-time copy of a cell's GPU-bound words. The layout is
+/// version-locked to the current sector index format (`INDEX_WORDS_PER_CELL`
+/// words: sector bases/masks, fill classes, flags) and brick records in
+/// sector order; snapshots are not persisted anywhere, so a length mismatch
+/// on load is a hard panic rather than a migration (clean break, D4).
+/// Per-voxel materials are not stored beyond the single `material` field
+/// (pre-existing limitation; restore fills buckets with it).
 #[derive(Clone, Debug, Default)]
 pub struct CellSnapshot {
     pub density_words: Vec<u32>,
@@ -20,6 +27,33 @@ pub struct CellSnapshot {
 
     pub brick_words: Vec<u32>,
     pub material: MaterialID,
+}
+
+/// A uniform tile: one cell's worth of state held without allocating a
+/// resident [`BrickHubCell`] (the CellManagerNode directory level — see
+/// `BrickHub::fill_tiles`). Tiles are *not* resident: they do not render,
+/// are not returned by cell handles, and report as missing to edits, but
+/// they record known content for a region so huge constant areas cost one
+/// directory slot per cell (or one root entry per 16³ node region) instead
+/// of a resident cell each. Generation supersedes a tile (a committed
+/// generated cell replaces the slot); admission materializes it (see
+/// [`CellTile::materialize`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellTile {
+    /// Known-empty cell.
+    Air,
+    /// Cell solid-filled with one material.
+    Solid(MaterialID),
+}
+
+impl CellTile {
+    /// Builds the resident cell this tile materializes to on admission.
+    pub(crate) fn materialize(self) -> BrickHubCell {
+        match self {
+            CellTile::Air => BrickHubCell::default(),
+            CellTile::Solid(material) => BrickHubCell::solid(material),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,8 +101,24 @@ impl BrickHubCell {
 
     fn apply_event(&mut self, event: map::BrickEditEvent) {
         match event {
-            map::BrickEditEvent::BrickAllocated { brick_index } => {
-                self.delta.register(StorageType::Indices, brick_index);
+            map::BrickEditEvent::BrickAllocated {
+                brick_index,
+                brick_to,
+                indices_from,
+            } => {
+                // Records from the insertion point shifted up one slot.
+                self.delta
+                    .register_range(StorageType::Brick, brick_index, brick_to);
+                if indices_from < SECTOR_MASK_WORD_OFFSET + SECTOR_MASK_WORDS_PER_CELL {
+                    self.delta.register_range(
+                        StorageType::Indices,
+                        indices_from,
+                        SECTOR_MASK_WORD_OFFSET + SECTOR_MASK_WORDS_PER_CELL,
+                    );
+                }
+            }
+
+            map::BrickEditEvent::BrickRecordChanged { brick_index } => {
                 self.delta.register(StorageType::Brick, brick_index);
             }
 
@@ -84,9 +134,20 @@ impl BrickHubCell {
                 self.delta.register(StorageType::Material, index);
             }
 
-            map::BrickEditEvent::BrickBecameEmpty { brick_index } => {
-                self.delta.register(StorageType::Brick, brick_index);
-                self.delta.register(StorageType::Indices, brick_index);
+            map::BrickEditEvent::BrickBecameEmpty {
+                brick_index,
+                brick_to,
+                indices_from,
+            } => {
+                self.delta
+                    .register_range(StorageType::Brick, brick_index, brick_to);
+                if indices_from < SECTOR_MASK_WORD_OFFSET + SECTOR_MASK_WORDS_PER_CELL {
+                    self.delta.register_range(
+                        StorageType::Indices,
+                        indices_from,
+                        SECTOR_MASK_WORD_OFFSET + SECTOR_MASK_WORDS_PER_CELL,
+                    );
+                }
             }
         }
     }
@@ -95,13 +156,10 @@ impl BrickHubCell {
         let mut cell = Self::default();
         cell.map.fill_solid(material);
         cell.delta
-            .register_range(StorageType::Brick, 0, BRICKS_PER_BRICKMAP);
+            .register_range(StorageType::Brick, 0, cell.map.physical_brick_count());
 
-        cell.delta.register_range(
-            StorageType::Material,
-            0,
-            BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK,
-        );
+        cell.delta
+            .register_range(StorageType::Material, 0, cell.map.material_element_count());
 
         cell.delta
             .register_range(StorageType::Indices, 0, INDEX_WORDS_PER_CELL);
@@ -174,6 +232,35 @@ impl BrickHubCell {
         self.delta.clear();
     }
 
+    /// Captures a before-image of this cell for undo (see
+    /// `BrickMap::capture_before_image`). `include_density` snapshots the
+    /// density words too — required for density-writing edits, skipped for
+    /// voxel-only edits.
+    pub(crate) fn capture_before_image(&self, include_density: bool) -> map::BrickMapBeforeImage {
+        self.map.capture_before_image(include_density)
+    }
+
+    /// Restores a captured before-image and registers full dirty ranges so
+    /// the next GPU flush re-uploads the restored state. Density is
+    /// re-registered only when the image carries density words.
+    pub(crate) fn restore_before_image(&mut self, image: map::BrickMapBeforeImage) {
+        let restore_density = image.has_density();
+        self.map.restore_before_image(image);
+        self.delta
+            .register_range(StorageType::Indices, 0, INDEX_WORDS_PER_CELL);
+        if restore_density {
+            self.delta
+                .register_range(StorageType::Density, 0, DENSITY_WORDS_PER_CELL);
+        }
+        let brick_count = self.map.physical_brick_count();
+        if brick_count > 0 {
+            self.delta
+                .register_range(StorageType::Brick, 0, brick_count);
+            self.delta
+                .register_range(StorageType::Material, 0, self.map.material_element_count());
+        }
+    }
+
     pub fn rebuild_from_current_density(
         &mut self,
         material: MaterialID,
@@ -191,6 +278,55 @@ impl BrickHubCell {
     ) {
         edit(self.map.density_mut());
         self.rebuild_from_current_density(material, options);
+    }
+
+    /// Writes density corners without reclassifying (first half of an
+    /// incremental/batched density edit; pair with
+    /// `rebuild_from_density_bricks`).
+    pub(crate) fn apply_density_writes(&mut self, edit: impl FnOnce(&mut DensityField)) {
+        edit(self.map.density_mut());
+    }
+
+    /// Reclassifies only the listed raw brick coords from the current
+    /// density field, preserving voxel work in untouched bricks (second
+    /// half of an incremental/batched density edit). With
+    /// `intern_after = false` the caller owns bucket compaction (the hub
+    /// batch flush interns once for all pending density edits on the cell).
+    pub(crate) fn rebuild_from_density_bricks(
+        &mut self,
+        touched_raw: &[UVec3],
+        material: MaterialID,
+        options: DensityClassifyOptions,
+        intern_after: bool,
+    ) {
+        let ranges =
+            self.map
+                .rebuild_bricks_from_density(touched_raw, material, options, intern_after);
+        self.register_build_ranges(ranges);
+    }
+
+    pub(crate) fn intern_bricks(&mut self) {
+        self.map.intern_bricks();
+    }
+
+    /// Bulk-fills a brick-aligned packed brick range solid with one
+    /// material (see `BrickMap::fill_aligned_bricks`), registering
+    /// full-cell ranges for the delta (positional shifts make precise
+    /// ranges span most of the vec anyway).
+    pub(crate) fn fill_aligned_bricks(
+        &mut self,
+        packed_min: UVec3,
+        packed_max_incl: UVec3,
+        material: MaterialID,
+    ) {
+        self.map
+            .fill_aligned_bricks(packed_min, packed_max_incl, material);
+        self.delta
+            .register_range(StorageType::Brick, 0, self.map.physical_brick_count());
+        self.delta
+            .register_range(StorageType::Material, 0, self.map.material_element_count());
+        self.delta
+            .register_range(StorageType::Indices, 0, INDEX_WORDS_PER_CELL);
     }
 
     pub fn set_brick_mesh_flag_box(&mut self, origin: UVec3, count: UVec3, flag: u32) {
@@ -215,6 +351,9 @@ impl BrickHubCell {
             return;
         }
         let cell_base = cell_id.as_vec3() * CELL_SIZE as f32;
+        // COW clone events during the loop are discarded; the full-range
+        // registrations after the intern pass below cover the final layout.
+        let mut cow_events = smallvec::SmallVec::<[map::BrickEditEvent; 4]>::new();
         for local_z in 0..CELL_SIZE as u32 {
             for local_x in 0..CELL_SIZE as u32 {
                 // Sample at the voxel's lattice point, not a +0.5 voxel
@@ -257,15 +396,22 @@ impl BrickHubCell {
                         continue;
                     };
                     let voxel = UVec3::new(local_x, local_y, local_z);
-                    self.map.set_voxel_material(voxel, *material);
+                    cow_events.clear();
+                    self.map
+                        .set_voxel_material(voxel, *material, &mut cow_events);
                 }
             }
         }
-        self.delta.register_range(
-            StorageType::Material,
-            0,
-            BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK,
-        );
+        // Bands diverge interned bricks via COW clones; re-dedup so identical
+        // post-band payloads (e.g. deep stone) collapse again, then register
+        // covering ranges for the final compacted layout.
+        self.map.intern_bricks();
+        self.delta
+            .register_range(StorageType::Brick, 0, self.map.physical_brick_count());
+        self.delta
+            .register_range(StorageType::Indices, 0, INDEX_WORDS_PER_CELL);
+        self.delta
+            .register_range(StorageType::Material, 0, self.map.material_element_count());
     }
 
     fn register_build_ranges(&mut self, ranges: map::MapBuildRanges) {
@@ -310,9 +456,13 @@ impl BrickHubCell {
             return true;
         }
         let updated = with_voxel_mesh_flag(material, enabled);
-        let Some(offset) = self.map.set_voxel_material(voxel, updated) else {
+        let mut events = Default::default();
+        let Some(offset) = self.map.set_voxel_material(voxel, updated, &mut events) else {
             return false;
         };
+        for event in events {
+            self.apply_event(event);
+        }
         self.delta.register(StorageType::Material, offset);
         true
     }
@@ -341,7 +491,10 @@ impl BrickHubCell {
 
     pub fn snapshot(&self) -> CellSnapshot {
         let density = self.map.density();
-        let brick_count = self.map.active_brick_count() as usize;
+        // Physical slots, not the occupied count: after removals a live brick
+        // can sit at a slot index >= active_brick_count, and restore expects
+        // brick words in slot order (grid words reference slot indices).
+        let brick_count = self.map.physical_brick_count();
         let bricks = self
             .map
             .get_brick(sns_helper::prelude::Range::new(0, brick_count));
@@ -563,6 +716,9 @@ impl GeneratedCell {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeneratedCellStatus {
     Committed,
+    /// A regeneration result replaced a resident cell's contents in place
+    /// (see `BrickHub::commit_regenerated_cell`).
+    Replaced,
     EvictionPending,
     Stale,
     OutsideResidency,

@@ -29,6 +29,11 @@ pub const MATERIALS_PER_WORD: usize = 2;
 
 pub const BRICKMAP_SIZE: usize = 8; // bricks per axis
 pub const BRICKS_PER_BRICKMAP: usize = BRICKMAP_SIZE * BRICKMAP_SIZE * BRICKMAP_SIZE;
+/// Material elements per cell: the reserved block 0 (RawIndex 0 is the unset
+/// sentinel, so the first real bucket starts at element VOXELS_PER_BRICK)
+/// plus one bucket per brick. Both the CPU bucket allocator's high-water
+/// mark and the per-cell GPU material allocation must cover this.
+pub const MATERIAL_ELEMENTS_PER_CELL: usize = (BRICKS_PER_BRICKMAP + 1) * VOXELS_PER_BRICK;
 pub const CELL_SIZE: usize = BRICKMAP_SIZE * BRICK_SIZE;
 /// Zero encodes an empty cell-local grid entry; occupied brick slots are stored as `slot + 1`.
 pub const EMPTY_BRICK_INDEX: u32 = 0;
@@ -69,10 +74,20 @@ pub const BRICK_FLAG_MASK: u32 = if BRICK_FLAG_BITS_PER_BRICK >= 32 {
 
 /// Words of the generic per-brick flag field, after the fill classifications.
 pub const BRICK_FLAG_WORDS_PER_CELL: usize = BRICKS_PER_BRICKMAP / 32;
-/// Total words of the cell-local index buffer: brick lookup grid, fill classes,
-/// brick flags.
-pub const INDEX_WORDS_PER_CELL: usize =
-    BRICKS_PER_BRICKMAP + FILL_CLASS_WORDS_PER_CELL + BRICK_FLAG_WORDS_PER_CELL;
+/// Cell-local index buffer layout: sector base offsets (8 words), sector
+/// occupancy masks (8 sectors of 2x2x2 blocks of 4x4x4 bricks, one bit per
+/// brick coord in packed grid space, two u32 words per mask), fill classes,
+/// brick flags. A coord's brick slot is
+/// `bases[sector] + popcount(mask & below-bit)`: bricks are stored packed
+/// in sector-major order with no per-coord grid entry.
+pub const SECTOR_BASE_WORDS_PER_CELL: usize = 8;
+pub const SECTOR_MASK_WORD_OFFSET: usize = SECTOR_BASE_WORDS_PER_CELL;
+pub const SECTOR_MASK_WORDS_PER_CELL: usize = 16;
+pub const FILL_CLASS_WORD_OFFSET: usize = SECTOR_MASK_WORD_OFFSET + SECTOR_MASK_WORDS_PER_CELL;
+pub const BRICK_FLAG_WORD_OFFSET: usize = FILL_CLASS_WORD_OFFSET + FILL_CLASS_WORDS_PER_CELL;
+/// Total words of the cell-local index buffer: sector bases + masks, fill
+/// classes, brick flags.
+pub const INDEX_WORDS_PER_CELL: usize = BRICK_FLAG_WORD_OFFSET + BRICK_FLAG_WORDS_PER_CELL;
 
 pub const KIND_BITS: u16 = 2;
 pub const PROPERTY_BITS: u16 = 6;

@@ -7,12 +7,35 @@ use crate::consts::{BRICKS_PER_BRICKMAP, MATERIALS_PER_WORD};
 use crate::cpu::{CellUploadSnapshot, StorageType};
 use crate::error::{BrickHubError, CompactionFailure};
 use crate::{CellKey, CellStore};
-use allocators::{CompactionReservation, DeviceAllocator};
+use allocators::{CellAllocation, CompactionReservation, DeviceAllocator};
 use bevy_math::IVec3;
 use device::Buffers;
 use scheduler::DeviceScheduler;
 use sns_helper::prelude::{GpuCompletion, GpuDevice, GpuError};
 use std::collections::HashSet;
+
+/// GPU destination index for one upload range. Brick/indices/density
+/// destinations are element indices; material destinations are word indices
+/// (two packed 16-bit references per u32 word), i.e. `(base + from) / 2` —
+/// the offset must not be added twice. Full-range uploads start at 0, which
+/// masked the double-add; delta ranges with `from > 0` landed `from/2`
+/// words too far.
+fn snapshot_destination(
+    storage: StorageType,
+    allocation: &CellAllocation,
+    from: usize,
+) -> Option<usize> {
+    match storage {
+        StorageType::Brick => allocation.get_brick().base().checked_add(from),
+        StorageType::Material => allocation
+            .get_material()
+            .base()
+            .checked_add(from)
+            .map(|element| element / MATERIALS_PER_WORD),
+        StorageType::Indices => allocation.get_index().base().checked_add(from),
+        StorageType::Density => allocation.get_density().base().checked_add(from),
+    }
+}
 
 pub(crate) struct FlushOutcome {
     pub(crate) restore_snapshots: Vec<CellUploadSnapshot>,
@@ -57,13 +80,25 @@ impl GpuStore {
         self.density_enabled
     }
 
-    pub(crate) fn admit_cell(&mut self, id: IVec3, ring: u8, density_enabled: bool) {
-        self.allocator.admit_cell(id, ring, density_enabled);
+    pub(crate) fn admit_cell(
+        &mut self,
+        id: IVec3,
+        ring: u8,
+        density_enabled: bool,
+        physical_bricks: usize,
+    ) {
+        self.allocator
+            .admit_cell(id, ring, density_enabled, physical_bricks);
     }
 
-    pub(crate) fn reserve_cells(&mut self, cells: usize, density_cells: usize) {
+    pub(crate) fn reserve_cells(
+        &mut self,
+        cells: usize,
+        bricks_per_cell: usize,
+        density_cells: usize,
+    ) {
         self.allocator
-            .reserve_cells(cells, density_cells.min(cells));
+            .reserve_cells(cells, bricks_per_cell, density_cells.min(cells));
     }
 
     pub(crate) fn allocation(&self, id: IVec3) -> Option<allocators::CellAllocation> {
@@ -160,6 +195,17 @@ impl GpuStore {
             }
         }
 
+        // Grow undersized variable allocations synchronously (migration
+        // copies complete before destinations are bound below, so delta
+        // uploads in this flush land in the new ranges).
+        self.grow_undersized_allocations(
+            &mut upload_snapshots,
+            &mut restore_snapshots,
+            cells,
+            gpu,
+            &mut first_error,
+        );
+
         if let Err(error) = self.bind_snapshot_destinations(&mut upload_snapshots, cells) {
             first_error.get_or_insert(error);
             restore_snapshots.extend(upload_snapshots);
@@ -180,6 +226,110 @@ impl GpuStore {
         FlushOutcome {
             restore_snapshots,
             error: first_error,
+        }
+    }
+
+    /// Grows allocations whose cell outgrew its variable admission (edits
+    /// appended bricks/buckets past the allocated counts). Runs after the
+    /// idle filter, so migration copies never race in-flight GPU use;
+    /// cells blocked by quarantine or a pending compaction keep their
+    /// snapshots for the next flush.
+    fn grow_undersized_allocations(
+        &mut self,
+        upload_snapshots: &mut Vec<CellUploadSnapshot>,
+        restore_snapshots: &mut Vec<CellUploadSnapshot>,
+        cells: &CellStore,
+        gpu: &dyn GpuDevice,
+        first_error: &mut Option<BrickHubError>,
+    ) {
+        let pending = std::mem::take(upload_snapshots);
+        for snapshot in pending {
+            let required_bricks = self.allocator.get(snapshot.id).and_then(|allocation| {
+                let slot = cells.get_slot(snapshot.id)?;
+                let state = slot.lock().ok()?;
+                let map = state.cell_ref().map();
+                let required_bricks = map.physical_brick_count();
+                let required_materials = map.material_element_count();
+                (required_bricks > allocation.get_brick().count()
+                    || required_materials > allocation.get_material().count())
+                .then_some(required_bricks)
+            });
+            let Some(required_bricks) = required_bricks else {
+                upload_snapshots.push(snapshot);
+                continue;
+            };
+            let blocked = self.allocator.is_gpu_quarantined(snapshot.id)
+                || self.compaction_pending.as_ref().is_some_and(|pending| {
+                    pending.reservations.iter().any(|r| r.id() == snapshot.id)
+                });
+            if blocked {
+                restore_snapshots.push(snapshot);
+                continue;
+            }
+            let new_brick_count = allocators::allocated_brick_count(required_bricks);
+            match self.grow_cell_allocation(snapshot.id, snapshot.key, new_brick_count, gpu) {
+                Ok(()) => upload_snapshots.push(snapshot),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    restore_snapshots.push(snapshot);
+                }
+            }
+        }
+    }
+
+    /// Synchronously grows one cell's brick/material ranges: reserves the
+    /// new ranges, copies the old contents (migration machinery), waits for
+    /// the copies, then commits the allocator swap. On failure the cell's
+    /// snapshot is restored by the caller and retried next flush (or the
+    /// reservation is quarantined when a submitted copy's destination is
+    /// uncertain, matching compaction failure handling).
+    fn grow_cell_allocation(
+        &mut self,
+        id: IVec3,
+        key: CellKey,
+        new_brick_count: usize,
+        gpu: &dyn GpuDevice,
+    ) -> Result<(), BrickHubError> {
+        let reservation = self
+            .allocator
+            .reserve_growth(id, new_brick_count)
+            .map_err(BrickHubError::Allocation)?;
+
+        if let Err(error) = self.ensure_capacity(gpu) {
+            let _ = self.allocator.cancel_growth(&reservation);
+            return Err(error);
+        }
+
+        self.scheduler.enqueue_migration_for_key(&reservation, key);
+        if let Err(error) = self.scheduler.resolve_migrations() {
+            let _ = self.allocator.cancel_growth(&reservation);
+            return Err(BrickHubError::MigrationResolve(error));
+        }
+
+        match self.scheduler.submit_migrations(&self.buffers, gpu) {
+            Ok(completions) => {
+                for completion in &completions {
+                    if let Err(error) = completion.wait() {
+                        let _ = self
+                            .allocator
+                            .quarantine_compaction(std::slice::from_ref(&reservation));
+                        return Err(BrickHubError::Gpu(error));
+                    }
+                }
+                self.allocator
+                    .commit_growth(&reservation)
+                    .map_err(BrickHubError::Allocation)
+            }
+            Err(failure) => {
+                if failure.destination_uncertain {
+                    let _ = self
+                        .allocator
+                        .quarantine_compaction(std::slice::from_ref(&reservation));
+                } else {
+                    let _ = self.allocator.cancel_growth(&reservation);
+                }
+                Err(BrickHubError::Gpu(failure.error))
+            }
         }
     }
 
@@ -335,18 +485,7 @@ impl GpuStore {
                 _ => true,
             });
             for range in &mut snapshot.ranges {
-                let base = match range.storage {
-                    StorageType::Brick => allocation.get_brick().base(),
-                    // Material destinations are word indices in the GPU mat buffer (two packed 16-bit references per u32 word).
-                    StorageType::Material => {
-                        (allocation.get_material().base() + range.from) / MATERIALS_PER_WORD
-                    }
-                    StorageType::Indices => allocation.get_index().base(),
-                    StorageType::Density => allocation.get_density().base(),
-                };
-
-                range.destination = base
-                    .checked_add(range.from)
+                range.destination = snapshot_destination(range.storage, allocation, range.from)
                     .ok_or(BrickHubError::Gpu(GpuError::CapacityOverflow))?;
             }
         }

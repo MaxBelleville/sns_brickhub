@@ -244,6 +244,17 @@ impl CellHeightfield {
         }
     }
 
+    /// Minimum lattice height over this cell's footprint (margin bound used
+    /// by `sample`'s early-outs).
+    pub fn min_height(&self) -> f32 {
+        self.min_height
+    }
+
+    /// Maximum lattice height over this cell's footprint.
+    pub fn max_height(&self) -> f32 {
+        self.max_height
+    }
+
     pub fn height_at_local(&self, local_x: f32, local_z: f32) -> f32 {
         let lx = local_x / self.step;
         let lz = local_z / self.step;
@@ -263,6 +274,36 @@ impl CellHeightfield {
             + h10 * fx * (1.0 - fz)
             + h01 * (1.0 - fx) * fz
             + h11 * fx * fz
+    }
+
+    /// Exact min/max of `height_at_local` over a brick's footprint (raw
+    /// brick coord, cell-local voxel space), including a one-lattice-cell
+    /// margin. Bilinear extrema occur at lattice vertices, so scanning the
+    /// covering lattice points (plus margin) bounds every interpolated
+    /// height in the footprint. Used for conservative generation skipping:
+    /// a brick whose top corner is below `min` (above `max`) is provably
+    /// inside (outside) the surface at every corner.
+    pub fn footprint_height_range(&self, brick_raw: UVec3) -> (f32, f32) {
+        let step = self.step;
+        let x0 = (brick_raw.x * 8) as f32;
+        let x1 = x0 + 8.0;
+        let z0 = (brick_raw.z * 8) as f32;
+        let z1 = z0 + 8.0;
+        let hi = self.side as i32 - 1;
+        let ix_lo = (((x0 - step) / step).floor() as i32).clamp(0, hi);
+        let ix_hi = (((x1 + step) / step).ceil() as i32).clamp(0, hi);
+        let iz_lo = (((z0 - step) / step).floor() as i32).clamp(0, hi);
+        let iz_hi = (((z1 + step) / step).ceil() as i32).clamp(0, hi);
+        let mut min = f32::INFINITY;
+        let mut max = f32::NEG_INFINITY;
+        for iz in iz_lo..=iz_hi {
+            for ix in ix_lo..=ix_hi {
+                let h = self.heights[iz as usize * self.side + ix as usize];
+                min = min.min(h);
+                max = max.max(h);
+            }
+        }
+        (min, max)
     }
 }
 

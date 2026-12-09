@@ -6,25 +6,31 @@ use crate::{
     error::PackedMaterialError,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MaterialAllocator {
     material_bucket: Vec<MaterialID>,
     next_bucket_index: usize,
 }
 
 impl MaterialAllocator {
+    /// `capacity` is a reservation hint only; the bucket grows on demand in
+    /// `alloc_next_block`, so `len()` is the allocated high-water mark
+    /// (reserved block 0 plus one block per allocated brick), not capacity.
     pub fn new(capacity: usize) -> Self {
         Self {
-            material_bucket: vec![0; capacity],
+            material_bucket: Vec::with_capacity(capacity),
             next_bucket_index: VOXELS_PER_BRICK,
         }
     }
 
-    /// Allocates one brick's per-voxel global material ID entries.
+    /// Allocates one brick's per-voxel global material ID entries, growing
+    /// the bucket (zero-filled) when the block extends past the high-water mark.
     pub fn alloc_next_block(&mut self) -> u32 {
         let start = self.next_bucket_index;
         let end = start + VOXELS_PER_BRICK;
-        assert!(end <= self.material_bucket.len());
+        if end > self.material_bucket.len() {
+            self.material_bucket.resize(end, 0);
+        }
         self.next_bucket_index = end;
         start as u32
     }
@@ -39,6 +45,21 @@ impl MaterialAllocator {
 
     pub fn fill_bucket_range(&mut self, start: usize, count: usize, material_id: MaterialID) {
         self.material_bucket[start..start + count].fill(material_id);
+    }
+
+    /// Copies one whole bucket onto another allocated block (COW clone).
+    pub(crate) fn copy_block(&mut self, dst_base: usize, src_base: usize) {
+        if dst_base != src_base {
+            self.material_bucket
+                .copy_within(src_base..src_base + VOXELS_PER_BRICK, dst_base);
+        }
+    }
+
+    /// Copies an external bucket slice onto an allocated block (intern
+    /// compaction, where source and destination are different allocators).
+    pub(crate) fn copy_block_from(&mut self, dst_base: usize, src: &[MaterialID]) {
+        debug_assert_eq!(src.len(), VOXELS_PER_BRICK);
+        self.material_bucket[dst_base..dst_base + VOXELS_PER_BRICK].copy_from_slice(src);
     }
 
     pub fn remove_bucket_index(&mut self, index: usize) {

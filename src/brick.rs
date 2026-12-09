@@ -63,6 +63,17 @@ impl Brick {
         self.raw_index
     }
 
+    /// Clears occupancy, LOD masks, and the material index for an in-place
+    /// reclassify of this record (incremental density rebuild). The bucket
+    /// allocation is untouched; callers reattach one via fill/start_idx.
+    pub(crate) fn reset_occupancy(&mut self) {
+        self.occupancy = [0; 8];
+        self.lod_mask_4x4x4 = 0;
+        self.lod_mask_2x2x2 = 0;
+        self.lod_mask_1x1x1 = 0;
+        self.raw_index = UNSET_RAW_INDEX;
+    }
+
     pub fn set_start_index<K: IndexKind>(&mut self, start_index: u32) {
         self.raw_index = StartIndex::<K>::new(start_index).get_raw();
     }
@@ -177,7 +188,7 @@ impl BrickStatusMask {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct BrickStatusGrid {
     /// 1 bit per brick
     masks: Vec<BrickStatusMask>, // each u32 = 32 bricks
@@ -197,9 +208,40 @@ impl BrickStatusGrid {
         self.masks[word].set_loaded(bit as u8);
     }
 
-    pub fn set_inactive(&mut self, brick_idx: usize) {
-        let word = brick_idx >> 5;
-        let bit = brick_idx & 31;
-        self.masks[word].clear_loaded(bit as u8);
+    /// Inserts a set bit at `pos`, shifting bits at/after `pos` up by one
+    /// (for a positional record insert at the same rank; bits past the last
+    /// valid slot must be zero, which holds while records ≤ capacity).
+    pub fn insert_at(&mut self, pos: usize) {
+        let word_idx = pos >> 5;
+        let bit = (pos & 31) as u32;
+        let low = self.masks[word_idx].bits & ((1u32 << bit) - 1);
+        for i in (word_idx..self.masks.len()).rev() {
+            let carry = if i > word_idx {
+                (self.masks[i - 1].bits >> 31) & 1
+            } else {
+                0
+            };
+            self.masks[i].bits = (self.masks[i].bits << 1) | carry;
+        }
+        self.masks[word_idx].bits |= low;
+        self.set_active(pos);
+    }
+
+    /// Removes the bit at `pos`, shifting higher bits down by one.
+    pub fn remove_at(&mut self, pos: usize) {
+        let word_idx = pos >> 5;
+        let bit = (pos & 31) as u32;
+        let low = self.masks[word_idx].bits & ((1u32 << bit) - 1);
+        for i in word_idx..self.masks.len() {
+            let carry = if i + 1 < self.masks.len() {
+                (self.masks[i + 1].bits & 1) << 31
+            } else {
+                0
+            };
+            self.masks[i].bits = (self.masks[i].bits >> 1) | carry;
+        }
+        self.masks[word_idx].bits |= low;
+        let last = self.masks.len() - 1;
+        self.masks[last].clear_loaded(31);
     }
 }

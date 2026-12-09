@@ -181,4 +181,5 @@ impl DensityField {
     pub fn words(&self) -> &[u32] {
         &self.words
     }
+
 }

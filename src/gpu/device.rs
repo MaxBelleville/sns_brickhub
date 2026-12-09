@@ -1,7 +1,7 @@
 use crate::brick::Brick;
 use crate::consts::{
     BRICKS_PER_BRICKMAP, DENSITY_WORDS_PER_CELL, INDEX_WORDS_PER_CELL, MATERIALS_PER_WORD,
-    VOXELS_PER_BRICK,
+    MATERIAL_ELEMENTS_PER_CELL,
 };
 use sns_helper::prelude::{GpuBuffer, GpuBufferHandle, GpuBufferUsage, GpuDevice, GpuError};
 use std::sync::{Mutex, OnceLock};
@@ -46,7 +46,7 @@ impl Buffers {
         const MIN_CELLS: usize = 128;
         let brick_min = MIN_CELLS * BRICKS_PER_BRICKMAP;
         let material_word_min =
-            MIN_CELLS * (BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK / MATERIALS_PER_WORD);
+            MIN_CELLS * (MATERIAL_ELEMENTS_PER_CELL / MATERIALS_PER_WORD);
         let index_min = MIN_CELLS * INDEX_WORDS_PER_CELL;
 
         // Density buffer: pre-allocate a larger initial capacity to avoid mid-run growth spikes.

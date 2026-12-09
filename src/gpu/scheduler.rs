@@ -321,7 +321,10 @@ impl GpuMigrationTask {
         new_count: usize,
         buffer: MigrationBuffer,
     ) -> Result<(), MigrationResolveError> {
-        if old_count != new_count {
+        // Compaction keeps counts equal; variable-size growth only enlarges
+        // brick/material ranges. The copy length is the old count, so the
+        // new territory is left for the uploads that triggered the growth.
+        if new_count < old_count {
             return Err(MigrationResolveError {
                 id: self.id,
                 key: self.key,

@@ -170,14 +170,35 @@ pub struct DeviceAllocator {
     quarantined: Vec<CellAllocation>,
 }
 
+/// Brick slots to allocate for a cell whose current physical brick count is
+/// `physical`: the count plus slack (at least 8 slots, else 1/8), capped at
+/// a full brickmap. The material allocation follows as one bucket per slot
+/// plus the reserved block 0. Edits that outgrow the allocation are handled
+/// by synchronous growth in flush (see `reserve_growth`).
+pub(crate) fn allocated_brick_count(physical: usize) -> usize {
+    physical
+        .saturating_add((physical / 8).max(8))
+        .min(BRICKS_PER_BRICKMAP)
+}
+
 impl DeviceAllocator {
-    pub fn admit_cell(&mut self, coord: IVec3, ring: u8, density_enabled: bool) -> &CellAllocation {
+    /// Admits a cell with GPU ranges sized from its current physical brick
+    /// count (`physical_bricks`, plus slack via `allocated_brick_count`)
+    /// instead of a full brickmap. Index and density ranges stay fixed-size.
+    pub fn admit_cell(
+        &mut self,
+        coord: IVec3,
+        ring: u8,
+        density_enabled: bool,
+        physical_bricks: usize,
+    ) -> &CellAllocation {
         self.allocations.entry(coord).or_insert_with(|| {
             let density_count = if density_enabled {
                 DENSITY_WORDS_PER_CELL
             } else {
                 0
             };
+            let allocated_bricks = allocated_brick_count(physical_bricks);
             let mut partial = PartialCellAllocation {
                 ring,
                 brick: None,
@@ -186,10 +207,13 @@ impl DeviceAllocator {
                 density: None,
             };
             partial
-                .take_brick(&mut self.bricks, BRICKS_PER_BRICKMAP)
+                .take_brick(&mut self.bricks, allocated_bricks)
                 .expect("brick allocation overflow");
             partial
-                .take_material(&mut self.materials, BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK)
+                .take_material(
+                    &mut self.materials,
+                    (allocated_bricks + 1) * VOXELS_PER_BRICK,
+                )
                 .expect("material allocation overflow");
             partial
                 .take_index(&mut self.indices, INDEX_WORDS_PER_CELL)
@@ -268,6 +292,92 @@ impl DeviceAllocator {
             self.allocations.insert(reservation.id, reservation.new);
             self.free_allocation(reservation.old);
         }
+        Ok(())
+    }
+
+    /// Reserves larger brick/material ranges for a cell that outgrew its
+    /// variable admission, keeping its index and density ranges. The
+    /// returned reservation reuses the compaction shape so the scheduler's
+    /// migration machinery can copy the old ranges into the new ones
+    /// (migration copies the old counts; new territory is filled by the
+    /// delta uploads that triggered the growth).
+    pub fn reserve_growth(
+        &mut self,
+        id: IVec3,
+        new_brick_count: usize,
+    ) -> Result<CompactionReservation, AllocationError> {
+        let old = self
+            .allocations
+            .get(&id)
+            .copied()
+            .ok_or(AllocationError::MissingAllocationSlot)?;
+        if self.pending_compactions.contains_key(&id) {
+            return Err(AllocationError::StaleReservation(id));
+        }
+        if new_brick_count <= old.brick.count() || new_brick_count > BRICKS_PER_BRICKMAP {
+            return Err(AllocationError::StaleReservation(id));
+        }
+
+        let mut partial = PartialCellAllocation {
+            ring: old.ring,
+            brick: None,
+            material: None,
+            index: None,
+            density: None,
+        };
+        let taken = partial
+            .take_brick(&mut self.bricks, new_brick_count)
+            .and_then(|_| {
+                partial.take_material(
+                    &mut self.materials,
+                    (new_brick_count + 1) * VOXELS_PER_BRICK,
+                )
+            });
+        if let Err(error) = taken {
+            // Index/density are not in the partial yet, so rollback cannot
+            // free the cell's live ranges by mistake.
+            self.rollback_reservation_attempt(&partial, &[]);
+            return Err(error);
+        }
+        partial.index = Some(old.index);
+        partial.density = Some(old.density);
+        let new = CellAllocation::try_from(partial)?;
+        let reservation = CompactionReservation { id, old, new };
+        self.pending_compactions.insert(
+            id,
+            PendingCompaction {
+                old: reservation.old,
+                new: reservation.new,
+                quarantined: false,
+            },
+        );
+        Ok(reservation)
+    }
+
+    /// Commits a growth reservation: swaps in the larger brick/material
+    /// ranges and frees only the old ones (index/density carry over).
+    pub fn commit_growth(
+        &mut self,
+        reservation: &CompactionReservation,
+    ) -> Result<(), AllocationError> {
+        self.validate_reservations(std::slice::from_ref(reservation), false)?;
+        self.pending_compactions.remove(&reservation.id);
+        self.allocations.insert(reservation.id, reservation.new);
+        self.bricks.free(reservation.old.brick);
+        self.materials.free(reservation.old.material);
+        Ok(())
+    }
+
+    /// Cancels a growth reservation, freeing only the new brick/material
+    /// ranges (the index range is shared with the live allocation).
+    pub fn cancel_growth(
+        &mut self,
+        reservation: &CompactionReservation,
+    ) -> Result<(), AllocationError> {
+        self.validate_reservations(std::slice::from_ref(reservation), false)?;
+        self.pending_compactions.remove(&reservation.id);
+        self.bricks.free(reservation.new.brick);
+        self.materials.free(reservation.new.material);
         Ok(())
     }
 
@@ -398,10 +508,15 @@ impl DeviceAllocator {
     }
 
     /// Pre-advances every range allocator so cells and density cells can be admitted without extending capacity.
-    pub fn reserve_cells(&mut self, cells: usize, density_cells: usize) {
+    /// `bricks_per_cell` is the caller's expected allocated brick count per
+    /// cell (clamped to a full brickmap); materials reserve one bucket per
+    /// brick plus the reserved block. Under-reserving only costs a later
+    /// buffer growth, never correctness (growth is handled in flush).
+    pub fn reserve_cells(&mut self, cells: usize, bricks_per_cell: usize, density_cells: usize) {
         if cells == 0 {
             return;
         }
+        let bricks_per_cell = bricks_per_cell.clamp(1, BRICKS_PER_BRICKMAP);
 
         let reserve = |range: &mut RangeAllocator, per_cell: usize| {
             if per_cell == 0 {
@@ -413,8 +528,11 @@ impl DeviceAllocator {
             }
         };
 
-        reserve(&mut self.bricks, BRICKS_PER_BRICKMAP);
-        reserve(&mut self.materials, BRICKS_PER_BRICKMAP * VOXELS_PER_BRICK);
+        reserve(&mut self.bricks, bricks_per_cell);
+        reserve(
+            &mut self.materials,
+            (bricks_per_cell + 1) * VOXELS_PER_BRICK,
+        );
         reserve(&mut self.indices, INDEX_WORDS_PER_CELL);
 
         if density_cells > 0 {

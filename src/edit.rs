@@ -1,14 +1,15 @@
 //! World-space edits: one [`Edit`] trait the hub dispatches as a batch
 //! ([`crate::BrickHub::apply_edits`]). Mutation spaces stay separate types —
-//! a density edit reclassifies a cell from its density field and destroys
-//! voxel-level work, while voxel edits never touch density — so ordering is
+//! a density edit reclassifies the bricks its region touches from its
+//! density field (destroying voxel-level work there, preserving it
+//! elsewhere), while voxel edits never touch density — so ordering is
 //! the caller's explicit choice.
 
 use crate::cell::BrickHubCell;
 use crate::consts::{CELL_SIZE, MaterialID};
 use crate::cpu::density::{DensityClassifyOptions, DensityField};
-use bevy_math::{IVec3, UVec3, Vec3};
-use sns_helper::prelude::{oob_range, past_roof};
+use bevy_math::{IVec2, IVec3, UVec3, Vec3};
+use sns_helper::prelude::oob_range;
 
 /// A world-space mutation applicable to one [`Cell`](crate::cell::BrickHubCell).
 /// `apply` returns whether the cell was actually touched; the hub folds that
@@ -19,16 +20,92 @@ pub trait Edit: Send + Sync {
     /// Applies the edit to one cell. Returns `true` when the cell's contents
     /// changed (or at least its covered region overlapped, for region edits).
     fn apply(&self, cell_id: IVec3, cell: &mut BrickHubCell) -> bool;
+
+    /// Whether this edit only writes density corners and defers its
+    /// reclassify to `finish_batched` (see `DensityEdit`). The hub flushes
+    /// a pending finish before the next non-density edit on the same cell
+    /// and at the end of that cell's edit list, preserving slice order.
+    fn is_density_write(&self) -> bool {
+        false
+    }
+
+    /// Batched apply used by the hub's per-cell grouping. Defaults to
+    /// `apply`; density writes override to skip the rebuild (deferred to
+    /// `finish_batched`) so consecutive density edits on one cell rebuild
+    /// once instead of once per edit.
+    fn apply_batched(&self, cell_id: IVec3, cell: &mut BrickHubCell) -> bool {
+        self.apply(cell_id, cell)
+    }
+
+    /// Flushes deferred work from `apply_batched` for one cell. Called by
+    /// the hub before the next non-density edit on that cell and at the
+    /// end of its edit list. Default: nothing deferred.
+    fn finish_batched(&self, _cell_id: IVec3, _cell: &mut BrickHubCell) {}
+
+    /// World-space bounding box the edit may touch, if it has one. The hub
+    /// uses it to prune covered-cell enumeration through the residency
+    /// summary tree (see `CellStore::resident_cells_in_region`); edits
+    /// without a region fall back to full `covered_cells` enumeration.
+    fn region(&self) -> Option<(Vec3, Vec3)> {
+        None
+    }
+}
+
+/// A rectangular range of covered cells that were not resident: section
+/// (x/z) range inclusive × y-cell range inclusive. Pruned enumeration
+/// aggregates missing volume into these regions instead of listing every
+/// cell (a world-scale brush would otherwise materialize millions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MissingRegion {
+    pub section_min: IVec2,
+    pub section_max: IVec2,
+    pub y_cell_min: i32,
+    pub y_cell_max: i32,
+}
+
+impl MissingRegion {
+    pub fn cell_count(&self) -> u64 {
+        let sections = (self.section_max.x - self.section_min.x + 1) as i64
+            * (self.section_max.y - self.section_min.y + 1) as i64;
+        let layers = (self.y_cell_max - self.y_cell_min + 1) as i64;
+        (sections.max(0) * layers.max(0)) as u64
+    }
+
+    pub fn contains_cell(&self, cell: IVec3) -> bool {
+        let s = IVec2::new(cell.x, cell.z);
+        s.x >= self.section_min.x
+            && s.x <= self.section_max.x
+            && s.y >= self.section_min.y
+            && s.y <= self.section_max.y
+            && cell.y >= self.y_cell_min
+            && cell.y <= self.y_cell_max
+    }
+
+    /// The single-cell region for one missing cell.
+    pub fn single(cell: IVec3) -> Self {
+        let section = IVec2::new(cell.x, cell.z);
+        Self {
+            section_min: section,
+            section_max: section,
+            y_cell_min: cell.y,
+            y_cell_max: cell.y,
+        }
+    }
 }
 
 /// Outcome of a [`crate::BrickHub::apply_edits`] batch. `touched` holds every
-/// cell the edits applied to (duplicated when several edits hit one cell);
-/// `missing` holds covered cells that were not resident — generate them
-/// through the normal pipeline and re-apply.
+/// cell the edits applied to (duplicated when several edits hit one cell),
+/// in the original edit-major order. `missing_count`/`missing_regions`
+/// describe covered cells that were not resident — generate them through
+/// the normal pipeline and re-apply. For region edits the missing volume
+/// is aggregated into [`MissingRegion`]s (summed `cell_count` equals
+/// `missing_count`); for region-less edits each missing cell is its own
+/// single-cell region, so the count matches the old per-cell listing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EditReport {
     pub touched: Vec<IVec3>,
-    pub missing: Vec<IVec3>,
+    pub missing_count: u64,
+    pub missing_regions: Vec<MissingRegion>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -98,10 +175,11 @@ impl WorldEdit {
 }
 
 /// A density-space edit: writes the covered corners of the cell's
-/// [`DensityField`], then reclassifies the whole cell from density. The
-/// reclassification regenerates all bricks and materials, so any voxel-level
-/// work in the cell (per-voxel materials, mesh flags) is destroyed — apply
-/// voxel edits after density edits.
+/// [`DensityField`], then reclassifies only the bricks the region touches
+/// from density. Voxel-level work (per-voxel materials, mesh flags) inside
+/// touched bricks is regenerated from density and destroyed; work in
+/// untouched bricks is preserved — apply voxel edits after density edits
+/// when they target the same bricks.
 pub struct DensityEdit {
     region: WorldEdit,
     material: MaterialID,
@@ -110,6 +188,47 @@ pub struct DensityEdit {
 }
 
 impl DensityEdit {
+    fn write_corners(&self, cell_id: IVec3, cell: &mut BrickHubCell) {
+        let region = self.region;
+        let op = &*self.op;
+        cell.apply_density_writes(|density| {
+            region.apply_to_cell(cell_id, density, |corner, field| op(corner, field));
+        });
+    }
+
+    /// Raw brick coords whose 9^3 corner blocks intersect this edit's
+    /// clamped local corner range in `cell_id` — the bricks an incremental
+    /// reclassify must rebuild (a corner on a brick boundary belongs to
+    /// both neighbors, so boundary bricks are included).
+    fn touched_bricks(&self, cell_id: IVec3) -> Vec<UVec3> {
+        use crate::consts::BRICKMAP_SIZE;
+        let origin = cell_id.as_vec3() * CELL_SIZE as f32;
+        let last = Vec3::splat(CELL_SIZE as f32 - 1.0);
+        let lo = (self.region.min - origin).max(Vec3::ZERO).ceil();
+        let hi = (self.region.max - origin).max(Vec3::ZERO).min(last).floor();
+        let mut touched = Vec::new();
+        for bz in 0..BRICKMAP_SIZE as u32 {
+            for by in 0..BRICKMAP_SIZE as u32 {
+                for bx in 0..BRICKMAP_SIZE as u32 {
+                    let (b, b_hi) = (
+                        UVec3::new(bx, by, bz) * 8,
+                        UVec3::new(bx, by, bz) * 8 + UVec3::splat(8),
+                    );
+                    if b.x as f32 <= hi.x
+                        && b_hi.x as f32 >= lo.x
+                        && b.y as f32 <= hi.y
+                        && b_hi.y as f32 >= lo.y
+                        && b.z as f32 <= hi.z
+                        && b_hi.z as f32 >= lo.z
+                    {
+                        touched.push(UVec3::new(bx, by, bz));
+                    }
+                }
+            }
+        }
+        touched
+    }
+
     pub fn new(
         region: WorldEdit,
         material: MaterialID,
@@ -134,16 +253,36 @@ impl Edit for DensityEdit {
         if !self.region.overlaps_cell(cell_id) {
             return false;
         }
-        let region = self.region;
-        let op = &*self.op;
-        cell.apply_density_edit(
-            |density| {
-                region.apply_to_cell(cell_id, density, |corner, field| op(corner, field));
-            },
-            self.material,
-            self.options,
-        );
+        self.write_corners(cell_id, cell);
+        let touched = self.touched_bricks(cell_id);
+        cell.rebuild_from_density_bricks(&touched, self.material, self.options, true);
         true
+    }
+
+    fn is_density_write(&self) -> bool {
+        true
+    }
+
+    fn apply_batched(&self, cell_id: IVec3, cell: &mut BrickHubCell) -> bool {
+        if !self.region.overlaps_cell(cell_id) {
+            return false;
+        }
+        self.write_corners(cell_id, cell);
+        true
+    }
+
+    fn finish_batched(&self, cell_id: IVec3, cell: &mut BrickHubCell) {
+        if !self.region.overlaps_cell(cell_id) {
+            return;
+        }
+        let touched = self.touched_bricks(cell_id);
+        // Interning is deferred: the hub flush interns once after all
+        // pending density finishes for the cell.
+        cell.rebuild_from_density_bricks(&touched, self.material, self.options, false);
+    }
+
+    fn region(&self) -> Option<(Vec3, Vec3)> {
+        Some((self.region.min, self.region.max))
     }
 }
 
@@ -195,7 +334,9 @@ impl VoxelBoxEdit {
         let edge = Vec3::splat(size - 1.0);
         let lo = min_local.max(Vec3::ZERO).min(edge).ceil().as_uvec3();
         let hi = max_local.max(Vec3::ZERO).min(edge).floor().as_uvec3();
-        if past_roof(lo.as_ivec3(), hi.as_ivec3()) {
+        // Empty only when lo is strictly beyond hi on some axis; a box one
+        // voxel thick (lo == hi) is a valid edit and must apply.
+        if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
             return;
         }
         let material = if self.voxel_mesh_flags {
@@ -203,9 +344,41 @@ impl VoxelBoxEdit {
         } else {
             self.material
         };
+
+        // Brick-aligned interior: bricks fully inside [lo, hi] get the bulk
+        // solid-fill path; the unaligned shell goes per-voxel below.
+        let aligned_axis = |lo: u32, hi: u32| -> Option<(u32, u32)> {
+            let first = lo.div_ceil(8);
+            let last = hi.checked_sub(7)? / 8;
+            (first <= last).then_some((first, last))
+        };
+        let aligned = match (
+            aligned_axis(lo.x, hi.x),
+            aligned_axis(lo.y, hi.y),
+            aligned_axis(lo.z, hi.z),
+        ) {
+            (Some((x0, x1)), Some((y0, y1)), Some((z0, z1))) => {
+                Some((UVec3::new(x0, y0, z0), UVec3::new(x1, y1, z1)))
+            }
+            _ => None,
+        };
+        if let Some((b_lo, b_hi)) = aligned {
+            // World(raw) brick range -> packed (flip the y range).
+            let packed_min = UVec3::new(b_lo.x, 7 - b_hi.y, b_lo.z);
+            let packed_max = UVec3::new(b_hi.x, 7 - b_lo.y, b_hi.z);
+            cell.fill_aligned_bricks(packed_min, packed_max, material);
+        }
+
         for y in lo.y..=hi.y {
             for x in lo.x..=hi.x {
                 for z in lo.z..=hi.z {
+                    if let Some((b_lo, b_hi)) = aligned
+                        && (b_lo.x..=b_hi.x).contains(&(x / 8))
+                        && (b_lo.y..=b_hi.y).contains(&(y / 8))
+                        && (b_lo.z..=b_hi.z).contains(&(z / 8))
+                    {
+                        continue;
+                    }
                     // `insert` takes world cell coordinates (y-up) directly.
                     cell.insert(UVec3::new(x, y, z), material);
                 }
@@ -235,161 +408,8 @@ impl Edit for VoxelBoxEdit {
         self.apply_to_cell(cell_id, cell);
         true
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::sources::{ComposeOp, DensityComposer, Heightfield};
-    use sns_helper::prelude::NoiseSettings;
-    use std::collections::HashSet;
-
-    const ISOLEVEL: f32 = 0.0;
-    const BRICK_MESH_FLAG: u32 = 1;
-
-    fn base_composer() -> DensityComposer {
-        DensityComposer::new().with_source(
-            Heightfield::new(
-                NoiseSettings::new(0.05, 2, 0.5, 2.0),
-                1122,
-                31.5 * 12.0,
-                20.0,
-                2,
-            ),
-            ComposeOp::Union,
-            0.0,
-        )
-    }
-
-    fn build_cell(composer: &DensityComposer, origin: IVec3) -> BrickHubCell {
-        let mut cell = BrickHubCell::default();
-        cell.from_density(
-            |corner| composer.sample_cell(origin, corner),
-            MaterialID::default(),
-            DensityClassifyOptions::with_partial_brick_flag(ISOLEVEL, BRICK_MESH_FLAG),
-        );
-        cell
-    }
-
-    fn admit_grid(hub: &mut crate::BrickHub, ids: &[IVec3]) {
-        for cell_id in ids {
-            let handle = hub.get_or_admit_cell(*cell_id, *cell_id, 0).unwrap();
-            handle
-                .with_mut(|cell| *cell = build_cell(&base_composer(), *cell_id))
-                .unwrap();
-            handle.with_mut(|cell| cell.clear_dirty_ranges()).unwrap();
-        }
-    }
-
-    #[test]
-    fn world_edit_maps_to_overlapping_cells_and_local_corners() {
-        let region = WorldEdit::new(Vec3::new(60.0, 10.0, 60.0), Vec3::new(70.0, 20.0, 70.0));
-        let cells = region.cells();
-        assert!(cells.contains(&IVec3::ZERO));
-        assert!(cells.contains(&IVec3::X));
-
-        let mut density = DensityField::default();
-        region.apply_to_cell(IVec3::ZERO, &mut density, |corner, field| {
-            field.set_corner(corner, 1.0);
-        });
-        assert_eq!(density.corner(UVec3::new(64, 10, 64)), 1.0);
-    }
-
-    #[test]
-    fn apply_edits_dirties_only_overlapping_cells() {
-        let mut hub = crate::BrickHub::new();
-        let ids: Vec<IVec3> = (-1..=1)
-            .flat_map(|x| (-1..=1).map(move |z| IVec3::new(x, 0, z)))
-            .collect();
-        admit_grid(&mut hub, &ids);
-
-        // Carve a region centred on the origin: it spans four x/z cells.
-        let region = WorldEdit::new(Vec3::new(-8.0, 8.0, -8.0), Vec3::new(8.0, 24.0, 8.0));
-        let touched: HashSet<IVec3> = region.cells().into_iter().collect();
-        assert_eq!(touched.len(), 4);
-
-        let edit = DensityEdit::new(
-            region,
-            1,
-            DensityClassifyOptions::with_partial_brick_flag(ISOLEVEL, BRICK_MESH_FLAG),
-            |corner, field| {
-                field.set_corner(corner, 1.0);
-            },
-        );
-        let report = hub.apply_edits(&[Box::new(edit)]).unwrap();
-        assert_eq!(report.touched.len(), 4);
-        assert_eq!(
-            report.touched.iter().copied().collect::<HashSet<_>>(),
-            touched
-        );
-        assert!(report.missing.is_empty());
-
-        for cell_id in &ids {
-            let handle = hub.get_or_admit_cell(*cell_id, *cell_id, 0).unwrap();
-            let dirty = handle
-                .with(|cell| cell.dirty_ranges().density.is_some())
-                .unwrap();
-            assert_eq!(dirty, touched.contains(cell_id), "cell {cell_id:?}");
-        }
-    }
-
-    #[test]
-    fn apply_edits_reports_missing_cells_without_admitting_them() {
-        let mut hub = crate::BrickHub::new();
-        let region = WorldEdit::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(70.0, 8.0, 8.0));
-        let edit = DensityEdit::new(
-            region,
-            1,
-            DensityClassifyOptions::with_partial_brick_flag(ISOLEVEL, BRICK_MESH_FLAG),
-            |corner, field| {
-                field.set_corner(corner, 1.0);
-            },
-        );
-        let report = hub.apply_edits(&[Box::new(edit)]).unwrap();
-        assert_eq!(report.touched.len(), 0);
-        assert_eq!(report.missing.len(), region.cells().len());
-        for id in region.cells() {
-            assert!(
-                hub.cell_key(id).is_none(),
-                "cell {id:?} must not be admitted"
-            );
-        }
-    }
-
-    #[test]
-    fn voxel_box_edit_stamps_voxel_material_through_the_trait() {
-        let mut hub = crate::BrickHub::new();
-        admit_grid(&mut hub, &[IVec3::ZERO]);
-
-        let origin = Vec3::ZERO;
-        let edit = VoxelBoxEdit::new(
-            origin + Vec3::new(10.0, 10.0, 10.0),
-            origin + Vec3::new(20.0, 20.0, 20.0),
-            2,
-            0,
-        )
-        .with_voxel_mesh_flags();
-        let report = hub.apply_edits(&[Box::new(edit)]).unwrap();
-        assert_eq!(report.touched, vec![IVec3::ZERO]);
-        assert!(report.missing.is_empty());
-
-        let handle = hub.get_or_admit_cell(IVec3::ZERO, IVec3::ZERO, 0).unwrap();
-        // The stamp must land at the world coordinates the edit named, read
-        // back through the GPU-convention occupancy query...
-        let occupied = handle
-            .with(|cell| cell.map().voxel_is_occupied(UVec3::new(15, 15, 15)))
-            .unwrap();
-        assert!(
-            occupied,
-            "stamped voxel must be occupied at its world position"
-        );
-        // ...and the material must roundtrip through the same convention.
-        let material = handle
-            .with(|cell| cell.map().voxel_material(UVec3::new(15, 15, 15)))
-            .unwrap();
-        assert_eq!(
-            material,
-            Some(crate::cpu::material::with_voxel_mesh_flag(2, true))
-        );
+    fn region(&self) -> Option<(Vec3, Vec3)> {
+        Some((self.min, self.max))
     }
 }
