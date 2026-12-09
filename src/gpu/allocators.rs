@@ -575,7 +575,7 @@ pub struct RangeAllocator {
 impl RangeAllocator {
     pub fn alloc(&mut self, count: usize) -> Result<Allocation, AllocationError> {
         if let Some((idx, range)) = self.free.iter().enumerate().find(|(_, r)| r.count >= count) {
-            let free_alloc = *range;
+            let base = range.base;
 
             if range.count == count {
                 self.free.swap_remove(idx);
@@ -584,7 +584,7 @@ impl RangeAllocator {
                 self.free[idx].count -= count;
             }
 
-            return Ok(free_alloc);
+            return Ok(Allocation { base, count });
         }
 
         let base = self.next;
