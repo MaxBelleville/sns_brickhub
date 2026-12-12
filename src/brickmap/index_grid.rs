@@ -4,6 +4,7 @@ use crate::consts::{
 };
 use bevy_math::*;
 use bytemuck::{self, Pod, Zeroable};
+use sns_helper::prelude::{popcount_below, voxel_to_index};
 use std::marker::PhantomData;
 
 #[repr(C)]
@@ -21,8 +22,7 @@ impl Default for IndexGrid {
 
 impl IndexGrid {
     pub fn index(coord: UVec3) -> usize {
-        let cell_size = BRICKMAP_SIZE as u32;
-        (coord.x + coord.y * cell_size + coord.z * cell_size * cell_size) as usize
+        voxel_to_index(coord, UVec3::splat(BRICKMAP_SIZE as u32)) as usize
     }
 
     fn fill_class_index(coord: UVec3) -> usize {
@@ -171,10 +171,6 @@ impl IndexGrid {
         // (snapshots) stay consistent even if stored bases ever drift.
         self.recompute_bases();
     }
-}
-
-fn popcount_below(mask: u64, bit: u32) -> u32 {
-    (mask & ((1u64 << bit) - 1)).count_ones()
 }
 
 #[repr(transparent)]

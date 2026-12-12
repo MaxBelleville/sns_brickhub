@@ -1,14 +1,12 @@
-use super::material;
+use crate::material::allocator as material;
 use crate::{
-    brick::{Brick, BrickStatusGrid},
+    brickmap::brick::{Brick, BrickStatusGrid},
+    brickmap::index_grid::{IndexGrid, IndexKind},
     consts::{BRICK_SIZE, BRICKS_PER_BRICKMAP, MaterialID, VOXELS_PER_BRICK},
-    cpu::{
-        density::DensityField,
-        index::{IndexGrid, IndexKind},
-    },
+    generation::density::DensityField,
 };
 
-use super::map::BrickEditEvent;
+use super::storage::BrickEditEvent;
 use bevy_math::UVec3;
 use smallvec::SmallVec;
 use sns_helper::prelude::{flip_y_vec, voxel_to_index};

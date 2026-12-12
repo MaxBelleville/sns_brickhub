@@ -18,7 +18,7 @@
 //! evictions since the edit) are not versioned: a cell that is no longer
 //! resident at undo time is reported as skipped in the [`UndoReport`].
 
-use crate::cpu::map::BrickMapBeforeImage;
+use crate::brickmap::before_image::BrickMapBeforeImage;
 use bevy_math::IVec3;
 
 /// Default ceiling on total before-image bytes retained across the undo

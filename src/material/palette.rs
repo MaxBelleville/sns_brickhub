@@ -1,15 +1,12 @@
-use crate::consts::MaterialID;
-use crate::cpu::material::{
-    MaterialKind, color_index, encode_material, material_kind, property_index,
+use crate::consts::{
+    MaterialID, PALETTE_HEADER_WORDS as HEADER_WORDS, PALETTE_MAX_COLORS as MAX_COLORS,
+    PALETTE_MAX_PROPERTIES as MAX_PROPERTIES,
 };
 use crate::error::{MaterialPaletteError, MaterialReferenceError};
+use crate::material::allocator::{
+    MaterialKind, color_index, encode_material, material_kind, property_index,
+};
 use bevy_math::prelude::*;
-
-const HEADER_WORDS: usize = 4;
-/// 8-bit color index space.
-const MAX_COLORS: usize = 1 << crate::consts::COLOR_BITS;
-/// 6-bit property index space.
-const MAX_PROPERTIES: usize = 64;
 
 /// Color + per-kind property definitions the packed voxel references point into.
 #[derive(Clone, Debug, Default, PartialEq)]

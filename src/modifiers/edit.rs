@@ -7,7 +7,7 @@
 
 use crate::cell::BrickHubCell;
 use crate::consts::{CELL_SIZE, MaterialID};
-use crate::cpu::density::{DensityClassifyOptions, DensityField};
+use crate::generation::density::{DensityClassifyOptions, DensityField};
 use bevy_math::{IVec2, IVec3, UVec3, Vec3};
 use sns_helper::prelude::oob_range;
 
@@ -106,6 +106,15 @@ pub struct EditReport {
     pub touched: Vec<IVec3>,
     pub missing_count: u64,
     pub missing_regions: Vec<MissingRegion>,
+    /// Covered cells that were not resident (and not admitted tile
+    /// cells) whose edits were queued in the pending-edit journal
+    /// instead of being dropped; they replay on generation/admission.
+    /// `missing_count` still counts them (they were not applied now).
+    pub journaled_count: u64,
+    /// Journal entries dropped by the pending-edit bound during this
+    /// call (oldest-first eviction, or immediate drop when the bound
+    /// is 0). Each unit is one (cell, edit) pair that will never apply.
+    pub journal_evicted_count: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -340,7 +349,7 @@ impl VoxelBoxEdit {
             return;
         }
         let material = if self.voxel_mesh_flags {
-            crate::cpu::material::with_voxel_mesh_flag(self.material, true)
+            crate::material::allocator::with_voxel_mesh_flag(self.material, true)
         } else {
             self.material
         };
@@ -393,6 +402,73 @@ impl VoxelBoxEdit {
                 self.mesh_flag,
             );
         }
+    }
+}
+
+/// A voxel-space removal edit: deletes every voxel in a world-space box
+/// (the destructible-terrain primitive — no physics, just removal).
+/// Mirrors [`VoxelBoxEdit`]'s bounds handling; never touches density.
+#[derive(Clone, Copy, Debug)]
+pub struct VoxelRemoveEdit {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl VoxelRemoveEdit {
+    pub fn new(min: Vec3, max: Vec3) -> Self {
+        Self {
+            min: min.min(max),
+            max: min.max(max),
+        }
+    }
+
+    pub fn cells(&self) -> Vec<IVec3> {
+        WorldEdit::new(self.min, self.max).cells()
+    }
+
+    pub fn apply_to_cell(&self, cell_id: IVec3, cell: &mut BrickHubCell) {
+        let size = CELL_SIZE as f32;
+        let origin = cell_id.as_vec3() * size;
+        let min_local = self.min - origin;
+        let max_local = self.max - origin;
+        if oob_range(
+            min_local.as_ivec3(),
+            max_local.as_ivec3(),
+            IVec3::splat(size as i32),
+        ) {
+            return;
+        }
+        let edge = Vec3::splat(size - 1.0);
+        let lo = min_local.max(Vec3::ZERO).min(edge).ceil().as_uvec3();
+        let hi = max_local.max(Vec3::ZERO).min(edge).floor().as_uvec3();
+        if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+            return;
+        }
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                for z in lo.z..=hi.z {
+                    cell.remove(UVec3::new(x, y, z));
+                }
+            }
+        }
+    }
+}
+
+impl Edit for VoxelRemoveEdit {
+    fn covered_cells(&self) -> Vec<IVec3> {
+        self.cells()
+    }
+
+    fn apply(&self, cell_id: IVec3, cell: &mut BrickHubCell) -> bool {
+        if !WorldEdit::new(self.min, self.max).overlaps_cell(cell_id) {
+            return false;
+        }
+        self.apply_to_cell(cell_id, cell);
+        true
+    }
+
+    fn region(&self) -> Option<(Vec3, Vec3)> {
+        Some((self.min, self.max))
     }
 }
 

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use bevy_math::IVec3;
 use sns_helper::prelude::GpuError;
 
-use crate::{cell, consts::MaterialID, gpu};
+use crate::{cell, consts::MaterialID, processors};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellAccessError {
@@ -67,7 +67,7 @@ pub enum CellGridError {
 pub struct MigrationResolveError {
     pub id: IVec3,
     pub key: cell::CellKey,
-    pub buffer: gpu::scheduler::MigrationBuffer,
+    pub buffer: processors::scheduler::MigrationBuffer,
     pub old_count: usize,
     pub new_count: usize,
 }

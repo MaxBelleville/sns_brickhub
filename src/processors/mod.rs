@@ -1,10 +1,11 @@
 pub(crate) mod allocators;
+pub(crate) mod cell_grid;
 pub(crate) mod device;
-pub mod grid;
 pub(crate) mod scheduler;
+pub(crate) mod uploads;
 use crate::consts::{BRICKS_PER_BRICKMAP, MATERIALS_PER_WORD};
 
-use crate::cpu::{CellUploadSnapshot, StorageType};
+use crate::cell::delta::StorageType;
 use crate::error::{BrickHubError, CompactionFailure};
 use crate::{CellKey, CellStore};
 use allocators::{CellAllocation, CompactionReservation, DeviceAllocator};
@@ -13,6 +14,7 @@ use device::Buffers;
 use scheduler::DeviceScheduler;
 use sns_helper::prelude::{GpuCompletion, GpuDevice, GpuError};
 use std::collections::HashSet;
+use uploads::CellUploadSnapshot;
 
 /// GPU destination index for one upload range. Brick/indices/density
 /// destinations are element indices; material destinations are word indices
@@ -47,11 +49,22 @@ struct PendingCompaction {
     completions: Vec<Box<dyn GpuCompletion>>,
 }
 
+/// A submitted cell-growth migration whose GPU copies have not been
+/// waited on yet, mirroring `PendingCompaction`: the reservation is
+/// committed by a later flush once every completion reports done, and
+/// the cell's delta uploads wait until then (snapshots restore and
+/// retry, exactly as for pending compactions).
+struct PendingGrowth {
+    reservation: CompactionReservation,
+    completions: Vec<Box<dyn GpuCompletion>>,
+}
+
 pub(crate) struct GpuStore {
     buffers: Buffers,
     allocator: DeviceAllocator,
     scheduler: DeviceScheduler,
     compaction_pending: Option<PendingCompaction>,
+    pending_growths: Vec<PendingGrowth>,
     density_enabled: bool,
 }
 
@@ -62,6 +75,7 @@ impl Default for GpuStore {
             allocator: DeviceAllocator::default(),
             scheduler: DeviceScheduler::default(),
             compaction_pending: None,
+            pending_growths: Vec::new(),
             density_enabled: true,
         }
     }
@@ -86,23 +100,43 @@ impl GpuStore {
         ring: u8,
         density_enabled: bool,
         physical_bricks: usize,
+        material_elements: usize,
     ) {
-        self.allocator
-            .admit_cell(id, ring, density_enabled, physical_bricks);
+        self.allocator.admit_cell(
+            id,
+            ring,
+            density_enabled,
+            physical_bricks,
+            material_elements,
+        );
     }
 
     pub(crate) fn reserve_cells(
         &mut self,
         cells: usize,
         bricks_per_cell: usize,
+        material_buckets_per_cell: usize,
         density_cells: usize,
     ) {
-        self.allocator
-            .reserve_cells(cells, bricks_per_cell, density_cells.min(cells));
+        self.allocator.reserve_cells(
+            cells,
+            bricks_per_cell,
+            material_buckets_per_cell,
+            density_cells.min(cells),
+        );
     }
 
     pub(crate) fn allocation(&self, id: IVec3) -> Option<allocators::CellAllocation> {
         self.allocator.get(id).copied()
+    }
+
+    pub(crate) fn ordinal(&self, id: IVec3) -> Option<u32> {
+        self.allocator.ordinal(id)
+    }
+
+    /// Every GPU-admitted cell allocation, in allocator map order.
+    pub(crate) fn allocated_cells(&self) -> Vec<(IVec3, allocators::CellAllocation)> {
+        self.allocator.allocated_cells()
     }
 
     pub(crate) fn cancel_cell_migrations(&mut self, key: CellKey) {
@@ -118,6 +152,13 @@ impl GpuStore {
             .compaction_pending
             .as_ref()
             .is_some_and(|pending| pending.reservations.iter().any(|r| r.id() == key.id))
+        {
+            return Ok(false);
+        }
+        if self
+            .pending_growths
+            .iter()
+            .any(|pending| pending.reservation.id() == key.id)
         {
             return Ok(false);
         }
@@ -150,7 +191,14 @@ impl GpuStore {
             },
         )?;
 
-        gpu.flush_retired_buffers()?;
+        // NOTE: retired growth buffers are NOT flushed here. Retirement
+        // cadence is the consumer's call (the demo renderer flushes +
+        // trims on growth frames / every 4th flush): flushing retired
+        // buffers inside ensure_capacity ran on every flush and cost
+        // tens of ms when the pool was large. Backends used with this
+        // store must tolerate retired buffers lingering until the
+        // consumer's safe point (the demo constructs its device with
+        // effectively unlimited pool limits for exactly this reason).
 
         Ok(())
     }
@@ -162,11 +210,14 @@ impl GpuStore {
         gpu: &dyn GpuDevice,
     ) -> FlushOutcome {
         let mut first_error = None;
-        let mut blocked_cells = HashSet::new();
+        // Commit finished growths first so their cells unblock below
+        // (snapshots re-taken this flush bind to the new ranges);
+        // in-flight or failed growths block their cells this flush.
+        let mut blocked_cells = self.poll_pending_growths(&mut first_error);
 
         if let Err(failure) = self.run_compaction(cells, gpu) {
-            first_error = Some(failure.error);
-            blocked_cells = failure.uncertain_cells;
+            first_error.get_or_insert(failure.error);
+            blocked_cells.extend(failure.uncertain_cells);
         }
 
         blocked_cells.extend(
@@ -179,32 +230,42 @@ impl GpuStore {
         let mut upload_snapshots = Vec::with_capacity(snapshots.len());
         let mut restore_snapshots = Vec::new();
 
-        for snapshot in snapshots {
-            let idle = match self.scheduler.cell_is_idle(snapshot.key) {
-                Ok(idle) => idle,
-                Err(error) => {
-                    first_error.get_or_insert(BrickHubError::Gpu(error));
-                    false
-                }
-            };
+        // Drop completed in-flight uses once per flush so the idle
+        // filter below drains only genuinely unfinished work.
+        {
+            let _idle_span = tracing::info_span!("flush_idle_filter").entered();
+            self.scheduler.prune_completed();
 
-            if blocked_cells.contains(&snapshot.id) || !idle {
-                restore_snapshots.push(snapshot);
-            } else if !snapshot.ranges.is_empty() {
-                upload_snapshots.push(snapshot);
+            for snapshot in snapshots {
+                let idle = match self.scheduler.cell_is_idle(snapshot.key) {
+                    Ok(idle) => idle,
+                    Err(error) => {
+                        first_error.get_or_insert(BrickHubError::Gpu(error));
+                        false
+                    }
+                };
+
+                if blocked_cells.contains(&snapshot.id) || !idle {
+                    restore_snapshots.push(snapshot);
+                } else if !snapshot.ranges.is_empty() {
+                    upload_snapshots.push(snapshot);
+                }
             }
         }
 
-        // Grow undersized variable allocations synchronously (migration
-        // copies complete before destinations are bound below, so delta
-        // uploads in this flush land in the new ranges).
-        self.grow_undersized_allocations(
-            &mut upload_snapshots,
-            &mut restore_snapshots,
-            cells,
-            gpu,
-            &mut first_error,
-        );
+        // Submit undersized-allocation growths without waiting; their
+        // cells restore snapshots this flush and upload next flush
+        // once poll_pending_growths commits the enlarged ranges.
+        {
+            let _grow_span = tracing::info_span!("flush_grow_submit").entered();
+            self.grow_undersized_allocations(
+                &mut upload_snapshots,
+                &mut restore_snapshots,
+                cells,
+                gpu,
+                &mut first_error,
+            );
+        }
 
         if let Err(error) = self.bind_snapshot_destinations(&mut upload_snapshots, cells) {
             first_error.get_or_insert(error);
@@ -244,7 +305,7 @@ impl GpuStore {
     ) {
         let pending = std::mem::take(upload_snapshots);
         for snapshot in pending {
-            let required_bricks = self.allocator.get(snapshot.id).and_then(|allocation| {
+            let required = self.allocator.get(snapshot.id).and_then(|allocation| {
                 let slot = cells.get_slot(snapshot.id)?;
                 let state = slot.lock().ok()?;
                 let map = state.cell_ref().map();
@@ -252,23 +313,47 @@ impl GpuStore {
                 let required_materials = map.material_element_count();
                 (required_bricks > allocation.get_brick().count()
                     || required_materials > allocation.get_material().count())
-                .then_some(required_bricks)
+                .then_some((required_bricks, required_materials))
             });
-            let Some(required_bricks) = required_bricks else {
+            let Some((required_bricks, required_materials)) = required else {
                 upload_snapshots.push(snapshot);
                 continue;
             };
             let blocked = self.allocator.is_gpu_quarantined(snapshot.id)
                 || self.compaction_pending.as_ref().is_some_and(|pending| {
                     pending.reservations.iter().any(|r| r.id() == snapshot.id)
-                });
+                })
+                || self
+                    .pending_growths
+                    .iter()
+                    .any(|pending| pending.reservation.id() == snapshot.id);
             if blocked {
                 restore_snapshots.push(snapshot);
                 continue;
             }
             let new_brick_count = allocators::allocated_brick_count(required_bricks);
-            match self.grow_cell_allocation(snapshot.id, snapshot.key, new_brick_count, gpu) {
-                Ok(()) => upload_snapshots.push(snapshot),
+            // Brick growth keeps the historical one-bucket-per-brick
+            // material sizing; materials-only growth (edits allocating
+            // buckets beyond the admitted distinct count) grows just past
+            // the requirement plus slack.
+            let allocation = self.allocator.get(snapshot.id).expect("allocation exists");
+            let new_material_count = if new_brick_count > allocation.get_brick().count() {
+                ((new_brick_count + 1) * crate::consts::VOXELS_PER_BRICK).max(required_materials)
+            } else {
+                required_materials + 8 * crate::consts::VOXELS_PER_BRICK
+            };
+            match self.submit_growth(
+                snapshot.id,
+                snapshot.key,
+                new_brick_count,
+                new_material_count,
+                gpu,
+            ) {
+                // Submitted but not committed: the delta upload waits
+                // for a later flush (snapshot restored and re-taken
+                // once the growth commits), exactly like a pending
+                // compaction cell.
+                Ok(()) => restore_snapshots.push(snapshot),
                 Err(error) => {
                     first_error.get_or_insert(error);
                     restore_snapshots.push(snapshot);
@@ -277,22 +362,70 @@ impl GpuStore {
         }
     }
 
-    /// Synchronously grows one cell's brick/material ranges: reserves the
-    /// new ranges, copies the old contents (migration machinery), waits for
-    /// the copies, then commits the allocator swap. On failure the cell's
-    /// snapshot is restored by the caller and retried next flush (or the
-    /// reservation is quarantined when a submitted copy's destination is
-    /// uncertain, matching compaction failure handling).
-    fn grow_cell_allocation(
+    /// Polls submitted growth migrations: commits those whose copies
+    /// finished, quarantines failures, and keeps the rest pending.
+    /// Returns the set of cells still blocked this flush (growth in
+    /// flight or just quarantined). Runs at flush start, before any
+    /// destination binding, so newly committed ranges are usable by
+    /// this flush's uploads.
+    fn poll_pending_growths(&mut self, first_error: &mut Option<BrickHubError>) -> HashSet<IVec3> {
+        let mut blocked = HashSet::new();
+        let mut remaining: Vec<PendingGrowth> = Vec::new();
+        for pending in std::mem::take(&mut self.pending_growths) {
+            let mut all_complete = true;
+            let mut completion_error = None;
+            for completion in &pending.completions {
+                match completion.is_complete() {
+                    Ok(true) => {}
+                    Ok(false) => all_complete = false,
+                    Err(error) => {
+                        all_complete = false;
+                        completion_error.get_or_insert(error);
+                    }
+                }
+            }
+            if let Some(error) = completion_error {
+                // A copy failed on the GPU: destination contents are
+                // uncertain, so quarantine exactly like a failed
+                // synchronous growth wait used to.
+                let _ = self
+                    .allocator
+                    .quarantine_compaction(std::slice::from_ref(&pending.reservation));
+                first_error.get_or_insert(BrickHubError::Gpu(error));
+                blocked.insert(pending.reservation.id());
+            } else if all_complete {
+                if let Err(error) = self.allocator.commit_growth(&pending.reservation) {
+                    first_error.get_or_insert(BrickHubError::Allocation(error));
+                    blocked.insert(pending.reservation.id());
+                }
+            } else {
+                blocked.insert(pending.reservation.id());
+                remaining.push(pending);
+            }
+        }
+        self.pending_growths = remaining;
+        blocked
+    }
+
+    /// Submits one cell's growth migration without waiting: reserves
+    /// the new ranges, copies the old contents (migration machinery),
+    /// and parks the reservation in `pending_growths` for a later
+    /// flush to commit once the copies finish (see
+    /// `poll_pending_growths`). The caller's snapshot restores and
+    /// retries after the commit. Submit-time failures cancel (or
+    /// quarantine, when the destination is uncertain) immediately,
+    /// matching the previous synchronous failure handling.
+    fn submit_growth(
         &mut self,
         id: IVec3,
         key: CellKey,
         new_brick_count: usize,
+        new_material_count: usize,
         gpu: &dyn GpuDevice,
     ) -> Result<(), BrickHubError> {
         let reservation = self
             .allocator
-            .reserve_growth(id, new_brick_count)
+            .reserve_growth(id, new_brick_count, new_material_count)
             .map_err(BrickHubError::Allocation)?;
 
         if let Err(error) = self.ensure_capacity(gpu) {
@@ -308,17 +441,11 @@ impl GpuStore {
 
         match self.scheduler.submit_migrations(&self.buffers, gpu) {
             Ok(completions) => {
-                for completion in &completions {
-                    if let Err(error) = completion.wait() {
-                        let _ = self
-                            .allocator
-                            .quarantine_compaction(std::slice::from_ref(&reservation));
-                        return Err(BrickHubError::Gpu(error));
-                    }
-                }
-                self.allocator
-                    .commit_growth(&reservation)
-                    .map_err(BrickHubError::Allocation)
+                self.pending_growths.push(PendingGrowth {
+                    reservation,
+                    completions,
+                });
+                Ok(())
             }
             Err(failure) => {
                 if failure.destination_uncertain {
@@ -496,7 +623,6 @@ impl GpuStore {
         &mut self,
         cells: &CellStore,
     ) -> Result<Option<Vec<allocators::CompactionReservation>>, BrickHubError> {
-        let ring = 0;
         if self.compaction_pending.is_some() {
             return Ok(None);
         }
@@ -505,12 +631,12 @@ impl GpuStore {
             return Ok(None);
         }
 
-        let candidates = self.allocator.select_compaction_candidates(ring);
+        let candidates = self.allocator.select_compaction_candidates();
         let mut eligible = Vec::with_capacity(candidates.len());
 
         for candidate in candidates {
             let id = candidate.get_id();
-            if cells.has_pending_eviction(id) {
+            if cells.ledger.has_pending_eviction(id) {
                 continue;
             }
 
@@ -532,5 +658,106 @@ impl GpuStore {
             .reserve_compaction(&eligible)
             .map(Some)
             .map_err(BrickHubError::Allocation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consts::VOXELS_PER_BRICK;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StubCompletion {
+        complete: Arc<AtomicBool>,
+        fail: bool,
+    }
+
+    impl GpuCompletion for StubCompletion {
+        fn is_complete(&self) -> Result<bool, GpuError> {
+            if self.fail {
+                Err(GpuError::Backend("stub copy failure".into()))
+            } else {
+                Ok(self.complete.load(Ordering::SeqCst))
+            }
+        }
+
+        fn wait(&self) -> Result<(), GpuError> {
+            if self.fail {
+                Err(GpuError::Backend("stub copy failure".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn store_with_pending_growth(fail: bool) -> (GpuStore, IVec3, Arc<AtomicBool>, usize) {
+        let mut store = GpuStore::default();
+        let cell = IVec3::ZERO;
+        let allocation = store
+            .allocator
+            .admit_cell(cell, 0, false, 64, 2 * VOXELS_PER_BRICK)
+            .clone();
+        let reservation = store
+            .allocator
+            .reserve_growth(
+                cell,
+                allocation.get_brick().count(),
+                allocation.get_material().count() + 4 * VOXELS_PER_BRICK,
+            )
+            .expect("materials-only growth reserves");
+        let complete = Arc::new(AtomicBool::new(false));
+        store.pending_growths.push(PendingGrowth {
+            reservation,
+            completions: vec![Box::new(StubCompletion {
+                complete: Arc::clone(&complete),
+                fail,
+            }) as Box<dyn GpuCompletion>],
+        });
+        let new_materials = allocation.get_material().count() + 4 * VOXELS_PER_BRICK;
+        (store, cell, complete, new_materials)
+    }
+
+    #[test]
+    fn pending_growth_blocks_until_complete_then_commits() {
+        let (mut store, cell, complete, new_materials) = store_with_pending_growth(false);
+        let old_materials = store.allocator.get(cell).unwrap().get_material().count();
+
+        // Incomplete: blocked, allocation unchanged, no error.
+        let mut error = None;
+        let blocked = store.poll_pending_growths(&mut error);
+        assert!(error.is_none());
+        assert!(blocked.contains(&cell));
+        assert_eq!(
+            store.allocator.get(cell).unwrap().get_material().count(),
+            old_materials
+        );
+        assert_eq!(store.pending_growths.len(), 1);
+
+        // Complete: commits, cell unblocks with the enlarged range.
+        complete.store(true, Ordering::SeqCst);
+        let blocked = store.poll_pending_growths(&mut error);
+        assert!(error.is_none());
+        assert!(blocked.is_empty());
+        assert!(store.pending_growths.is_empty());
+        assert_eq!(
+            store.allocator.get(cell).unwrap().get_material().count(),
+            new_materials
+        );
+    }
+
+    #[test]
+    fn pending_growth_error_quarantines_and_blocks() {
+        let (mut store, cell, _complete, _new_materials) = store_with_pending_growth(true);
+
+        let mut error = None;
+        let blocked = store.poll_pending_growths(&mut error);
+        assert!(error.is_some(), "copy failure surfaces");
+        assert!(blocked.contains(&cell));
+        assert!(
+            store.allocator.is_gpu_quarantined(cell),
+            "failed growth quarantines the cell"
+        );
+        assert!(store.pending_growths.is_empty());
     }
 }

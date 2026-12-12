@@ -5,7 +5,10 @@
 
 use crate::consts::CELL_SIZE;
 use bevy_math::{IVec2, IVec3, UVec3, Vec2, Vec3};
-use sns_helper::prelude::{Fbm2D, Fbm3D, NoiseSampler, NoiseSettings, SimdNoiseBackend};
+use sns_helper::prelude::{
+    Fbm2D, Fbm3D, NoiseSampler, NoiseSettings, SimdNoiseBackend, bilerp, smooth_max, smooth_min,
+    trilerp,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -29,23 +32,14 @@ impl<F: Fn(Vec3) -> f32 + Send + Sync> DensitySource for F {
 
 /// Signed distance to a sphere centered at the origin (negative inside).
 /// Compose with a captured center: `|p| sphere(p - center, radius)`.
-pub fn sphere(p: Vec3, radius: f32) -> f32 {
-    p.length() - radius
-}
+pub use sns_helper::prelude::sphere_sdf as sphere;
 
 /// Signed distance to an axis-aligned box (negative inside).
-pub fn box_sdf(p: Vec3, min: Vec3, max: Vec3) -> f32 {
-    let half = (max - min) * 0.5;
-    let q = (p - (max + min) * 0.5).abs() - half;
-    q.max(Vec3::ZERO).length() + q.x.max(q.y.max(q.z)).min(0.0)
-}
+pub use sns_helper::prelude::box_sdf;
 
 /// Stateless FBM sample. Hot paths should use [`Heightfield`] / [`NoiseCaves`]
 /// instead: their shared lattice caches keep border samples identical across
 /// cells and avoid re-creating the sampler per call.
-pub fn noise_fbm(p: Vec3, settings: NoiseSettings, seed: i32) -> f32 {
-    NoiseSampler::new(SimdNoiseBackend, settings).sample_point_vec3::<Fbm3D>(p, seed)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComposeOp {
@@ -59,18 +53,6 @@ struct Layer {
     source: Arc<dyn DensitySource>,
     op: ComposeOp,
     smoothing: f32,
-}
-
-fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
-    if k <= 0.0 {
-        return a.min(b);
-    }
-    let h = (0.5 + 0.5 * (b - a) / k).clamp(0.0, 1.0);
-    b * (1.0 - h) + a * h - k * h * (1.0 - h)
-}
-
-fn smooth_max(a: f32, b: f32, k: f32) -> f32 {
-    -smooth_min(-a, -b, k)
 }
 
 #[derive(Clone, Default)]
@@ -130,7 +112,10 @@ impl DensityComposer {
 
 #[derive(Clone)]
 pub struct Heightfield {
-    sampler: Arc<NoiseSampler<SimdNoiseBackend>>,
+    // Owned (not `Arc`): `NoiseSampler` is `Clone`, and clones share only
+    // the lattice cache below, which must stay shared for border-identical
+    // samples across cells.
+    sampler: NoiseSampler<SimdNoiseBackend>,
     seed: i32,
     scale: f32,
     base: f32,
@@ -147,7 +132,7 @@ impl Heightfield {
         lattice_step: u32,
     ) -> Self {
         Self {
-            sampler: Arc::new(NoiseSampler::new(SimdNoiseBackend, settings)),
+            sampler: NoiseSampler::new(SimdNoiseBackend, settings),
             seed,
             scale,
             base,
@@ -178,10 +163,7 @@ impl Heightfield {
         let h10 = self.lattice(ix + 1, iz);
         let h01 = self.lattice(ix, iz + 1);
         let h11 = self.lattice(ix + 1, iz + 1);
-        h00 * (1.0 - fx) * (1.0 - fz)
-            + h10 * fx * (1.0 - fz)
-            + h01 * (1.0 - fx) * fz
-            + h11 * fx * fz
+        bilerp(h00, h10, h01, h11, fx, fz)
     }
 }
 
@@ -270,10 +252,7 @@ impl CellHeightfield {
         let h10 = idx(ix1, iz);
         let h01 = idx(ix, iz1);
         let h11 = idx(ix1, iz1);
-        h00 * (1.0 - fx) * (1.0 - fz)
-            + h10 * fx * (1.0 - fz)
-            + h01 * (1.0 - fx) * fz
-            + h11 * fx * fz
+        bilerp(h00, h10, h01, h11, fx, fz)
     }
 
     /// Exact min/max of `height_at_local` over a brick's footprint (raw
@@ -323,7 +302,7 @@ impl DensitySource for CellHeightfield {
 
 #[derive(Clone)]
 pub struct NoiseCaves {
-    sampler: Arc<NoiseSampler<SimdNoiseBackend>>,
+    sampler: NoiseSampler<SimdNoiseBackend>,
     seed: i32,
     threshold: f32,
     step: f32,
@@ -333,7 +312,7 @@ pub struct NoiseCaves {
 impl NoiseCaves {
     pub fn new(settings: NoiseSettings, seed: i32, threshold: f32, lattice_step: u32) -> Self {
         Self {
-            sampler: Arc::new(NoiseSampler::new(SimdNoiseBackend, settings)),
+            sampler: NoiseSampler::new(SimdNoiseBackend, settings),
             seed,
             threshold,
             step: lattice_step.max(1) as f32,
@@ -353,19 +332,15 @@ impl NoiseCaves {
         let p = world / self.step;
         let base = IVec3::new(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
         let f = p - base.as_vec3();
-        let mut value = 0.0;
-        for dz in 0..2 {
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let corner = base + IVec3::new(dx, dy, dz);
-                    let wx = if dx == 0 { 1.0 - f.x } else { f.x };
-                    let wy = if dy == 0 { 1.0 - f.y } else { f.y };
-                    let wz = if dz == 0 { 1.0 - f.z } else { f.z };
-                    value += self.lattice(corner) * wx * wy * wz;
-                }
-            }
-        }
-        value
+        let c000 = self.lattice(base);
+        let c100 = self.lattice(base + IVec3::new(1, 0, 0));
+        let c010 = self.lattice(base + IVec3::new(0, 1, 0));
+        let c110 = self.lattice(base + IVec3::new(1, 1, 0));
+        let c001 = self.lattice(base + IVec3::new(0, 0, 1));
+        let c101 = self.lattice(base + IVec3::new(1, 0, 1));
+        let c011 = self.lattice(base + IVec3::new(0, 1, 1));
+        let c111 = self.lattice(base + IVec3::new(1, 1, 1));
+        trilerp([c000, c100, c010, c110, c001, c101, c011, c111], f)
     }
 }
 
@@ -380,7 +355,7 @@ mod tests {
     use super::*;
     use crate::cell::BrickHubCell;
     use crate::consts::MaterialID;
-    use crate::cpu::density::DensityClassifyOptions;
+    use crate::generation::density::DensityClassifyOptions;
 
     const SEED: i32 = 1122;
     const ISOLEVEL: f32 = 0.0;

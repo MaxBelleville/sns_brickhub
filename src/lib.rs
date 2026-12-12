@@ -1,71 +1,79 @@
-mod brick;
+mod brickmap;
 mod cell;
 mod consts;
-mod cpu;
-mod edit;
+mod directory;
 mod error;
-mod gpu;
-mod palette;
-mod sources;
-mod undo;
+mod generation;
+mod material;
+mod modifiers;
+mod processors;
+mod residency;
+mod snapshot;
 
 use bevy_math::{IVec2, IVec3, Vec3};
-use cpu::CellStore;
-use cpu::density::{DensityClassifyOptions, DensityField};
-use cpu::residency::{SECTION_CELL_LAYERS, Section, section_of_cell};
-use gpu::GpuStore;
-use palette::MaterialPalette;
-use std::collections::{HashSet, VecDeque};
+use cell::CellStore;
+use material::MaterialPalette;
+use processors::GpuStore;
+use residency::{Section, section_of_cell};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
-use cell::{
-    BrickHubCell, CellHandle, CellKey, CellTile, GeneratedCell, GeneratedCellResult,
-    GeneratedCellStatus, GenerationToken,
-};
+use cell::{BrickHubCell, CellKey, CellTile, GenerationToken};
 
 use crate::error::{BrickHubError, InvalidMaterialReference};
 
 use sns_helper::prelude::{GpuCompletion, GpuDevice};
 
 use consts::MaterialID;
-use edit::{Edit, EditReport, MissingRegion};
-use gpu::allocators::CellAllocation;
-use gpu::device::GpuBufferHandles;
-use undo::{CellBeforeImage, UndoFrame};
+use modifiers::{Edit, UndoFrame};
+use processors::allocators::CellAllocation;
+use processors::device::GpuBufferHandles;
 
 pub mod prelude {
+    pub use crate::brickmap::index_grid::LodKind;
     pub use crate::cell::{
         BrickHubCell, CellDirtyRanges, CellHandle, CellKey, CellSnapshot, CellTile, GeneratedCell,
         GeneratedCellResult, GeneratedCellStatus, GenerationToken,
     };
     pub use crate::consts::*;
-    pub use crate::cpu::density::{DensityClassifyOptions, DensityField};
-    pub use crate::cpu::index::LodKind;
-    pub use crate::cpu::residency::{
+    pub use crate::error::*;
+    pub use crate::generation::density::{DensityClassifyOptions, DensityField};
+    pub use crate::generation::sources::{
+        CellHeightfield, ComposeOp, DensityComposer, DensitySource, Heightfield, NoiseCaves,
+        box_sdf, sphere,
+    };
+    pub use crate::modifiers::{
+        DensityEdit, Edit, EditReport, MissingRegion, VoxelBoxEdit, VoxelRemoveEdit, WorldEdit,
+    };
+    pub use crate::residency::{
         CLIPMAP_RINGS, ClipmapRing, SECTION_CELL_LAYERS, Section, SectionResidencyDecision,
         classify_ring, classify_section, section_cell, section_of_cell,
     };
-    pub use crate::edit::{DensityEdit, Edit, EditReport, MissingRegion, VoxelBoxEdit, WorldEdit};
-    pub use crate::error::*;
-    pub use crate::sources::{
-        CellHeightfield, ComposeOp, DensityComposer, DensitySource, Heightfield, NoiseCaves,
-        box_sdf, noise_fbm, sphere,
+    pub use crate::{
+        BrickHub, FlushSnapshot, ResidencySnapshot, SectionGeneration, TileFillReport,
     };
-    pub use crate::{BrickHub, SectionGeneration, TileFillReport};
 
-    pub use crate::cpu::map::{BrickMap, FillMode};
-    pub use crate::cpu::material::{
+    pub use crate::DEFAULT_PENDING_EDIT_LIMIT;
+    pub use crate::brickmap::{BrickMap, FillMode};
+    pub use crate::material::allocator::{
         MaterialKind, color_index, encode_material, material_kind, property_index, solid_material,
         voxel_mesh_flag, with_voxel_mesh_flag,
     };
-    pub use crate::gpu::allocators::CellAllocation;
-    pub use crate::gpu::device::{BufferGrowthSnapshot, GpuBufferHandles, buffer_growth_snapshot};
-    pub use crate::gpu::grid::{
-        CellGridBounds, CellGridTable, serialize_cell_allocation, serialize_cell_allocations,
+    pub use crate::material::palette::{MaterialPalette, PaletteMaterials};
+    pub use crate::modifiers::{DEFAULT_UNDO_LIMIT_BYTES, UndoReport};
+    pub use crate::processors::allocators::CellAllocation;
+    pub use crate::processors::cell_grid::{
+        CellGridBounds, CellGridTable, CellState, serialize_cell_allocation,
+        serialize_cell_allocations,
     };
-    pub use crate::gpu::scheduler::MigrationBuffer;
-    pub use crate::palette::{MaterialPalette, PaletteMaterials};
-    pub use crate::undo::{DEFAULT_UNDO_LIMIT_BYTES, UndoReport};
+    pub use crate::processors::device::{
+        BufferGrowthSnapshot, GpuBufferHandles, buffer_growth_snapshot,
+    };
+    pub use crate::processors::scheduler::MigrationBuffer;
 }
+
+/// Default pending-edit journal bound, in (cell, edit) entries.
+pub const DEFAULT_PENDING_EDIT_LIMIT: usize = 65_536;
 
 #[derive(Clone, Debug)]
 pub struct SectionGeneration {
@@ -77,6 +85,63 @@ impl SectionGeneration {
     pub fn primary_token(&self) -> GenerationToken {
         self.tokens[0]
     }
+}
+
+/// One consistent residency snapshot (see [`BrickHub::residency_snapshot`]).
+/// `tiles` is shared until the tile generation moves; `epoch` is the
+/// residency generation the snapshot was taken at.
+#[derive(Clone)]
+pub struct ResidencySnapshot {
+    pub epoch: u64,
+    pub resident: std::collections::HashSet<IVec3>,
+    pub tiles: std::sync::Arc<Vec<(IVec3, CellTile)>>,
+}
+
+/// One consistent post-flush snapshot (see [`BrickHub::flush_snapshot`]).
+#[derive(Clone)]
+pub struct FlushSnapshot {
+    pub allocations: Vec<(IVec3, crate::processors::allocators::CellAllocation, u32)>,
+    /// Order-independent fingerprint over `allocations` (seeded with the
+    /// count; `mix_u64_entry` per entry). Consumers fold overlay state
+    /// (directory states) into this value with the same step.
+    pub allocations_fingerprint: u64,
+    /// Shared tile enumeration (rebuilt inside the hub only when the
+    /// tile generation moves; `Arc` identity is the cache key).
+    pub tiles: std::sync::Arc<Vec<(IVec3, CellTile)>>,
+    /// Current palette serialization (uploaded by the consumer when it
+    /// differs from what it last uploaded).
+    pub palette_bytes: Vec<u8>,
+    pub handles: GpuBufferHandles,
+}
+
+/// Folds the allocation table into an order-independent fingerprint
+/// (allocator map order must not perturb it). The per-entry hash layout
+/// is the renderer's historical formula, moved verbatim so fingerprint
+/// values are unchanged by the move behind the seam.
+fn allocations_fingerprint(
+    allocations: &[(IVec3, crate::processors::allocators::CellAllocation, u32)],
+) -> u64 {
+    // Canonical order first: the xor+add fold is not commutative under
+    // carry, and allocator map iteration order varies between runs —
+    // without this the fingerprint (and every cache keyed on it) would
+    // spuriously miss on identical allocation tables.
+    let mut ordered: Vec<&(IVec3, crate::processors::allocators::CellAllocation, u32)> =
+        allocations.iter().collect();
+    ordered.sort_by_key(|(id, _, _)| (id.x, id.y, id.z));
+    let mut fingerprint: u64 = allocations.len() as u64;
+    for (id, alloc, ordinal) in ordered {
+        let entry_hash = (id.x as u64)
+            .wrapping_add((id.y as u64) << 16)
+            .wrapping_add((id.z as u64) << 32)
+            .wrapping_mul(0x9e3779b97f4a7c15)
+            ^ (alloc.get_brick().base() as u64).wrapping_mul(0xc2b2ae3d27d4eb4f)
+            ^ (alloc.get_brick().count() as u64).wrapping_mul(0x165667919e3779f9)
+            ^ (alloc.get_material().base() as u64).wrapping_mul(0x27d4eb2f165667c5)
+            ^ (alloc.get_material().count() as u64).wrapping_mul(0x85ebca77c2b2ae63)
+            ^ (*ordinal as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+        fingerprint = sns_helper::prelude::mix_u64_entry(fingerprint, entry_hash);
+    }
+    fingerprint
 }
 
 /// Outcome of [`BrickHub::fill_tiles`].
@@ -98,6 +163,11 @@ pub struct BrickHub {
     gpu: GpuStore,
     palette: MaterialPalette,
     allocations_dirty: bool,
+    /// Extent (vertical stack) of each section admitted through the
+    /// section APIs, so a residency-driven eviction can unload the whole
+    /// column as issued instead of reconstructing it from the default
+    /// layer count. Entries are dropped on unload.
+    section_extents: HashMap<IVec2, Section>,
     no_density_sections: HashSet<IVec2>,
     external_residency: bool,
     /// Undo history (oldest at the front). See the `undo` module.
@@ -105,9 +175,17 @@ pub struct BrickHub {
     redo_stack: Vec<UndoFrame>,
     /// Sum of frame bytes across both stacks.
     undo_bytes: usize,
-    /// `None` = [`undo::DEFAULT_UNDO_LIMIT_BYTES`]; `Some(0)` disables
+    /// `None` = [`modifiers::undo::DEFAULT_UNDO_LIMIT_BYTES`]; `Some(0)` disables
     /// recording entirely.
     undo_limit_bytes: Option<usize>,
+    /// Pending-edit journal: edits whose covered cells were not
+    /// resident at apply time, queued FIFO (one entry per covered cell)
+    /// and replayed on generation commit / regeneration / admission.
+    /// Bounded by `pending_edit_limit` with oldest-first eviction.
+    pending_edits: VecDeque<(IVec3, Arc<dyn Edit>)>,
+    /// `None` = [`DEFAULT_PENDING_EDIT_LIMIT`]; `Some(0)` disables
+    /// journaling (non-resident edits are dropped, as before).
+    pending_edit_limit: Option<usize>,
 }
 
 impl BrickHub {
@@ -137,10 +215,15 @@ impl BrickHub {
         &mut self,
         cells: usize,
         bricks_per_cell: usize,
+        material_buckets_per_cell: usize,
         density_cells: usize,
     ) {
-        self.gpu
-            .reserve_cells(cells, bricks_per_cell, density_cells);
+        self.gpu.reserve_cells(
+            cells,
+            bricks_per_cell,
+            material_buckets_per_cell,
+            density_cells,
+        );
     }
 
     pub fn set_no_density_sections(&mut self, sections: HashSet<IVec2>) {
@@ -156,7 +239,7 @@ impl BrickHub {
     }
 
     pub fn has_pending_generation(&self, id: IVec3) -> bool {
-        self.cpu.has_pending_generation(id)
+        self.cpu.ledger.has_pending_generation(id)
     }
 
     /// Whether residency or GPU cell allocation ranges changed since last cleared.
@@ -205,488 +288,6 @@ impl BrickHub {
             .any(|material| self.palette.validate_material(material).is_err()))
     }
 
-    /// Initial contents for a newly admitted cell: its uniform tile
-    /// materialized when the directory slot holds one, else empty.
-    fn admit_contents(&self, id: IVec3) -> BrickHubCell {
-        self.cpu
-            .tile_at(id)
-            .map(CellTile::materialize)
-            .unwrap_or_default()
-    }
-
-    pub fn get_or_admit_cell(
-        &mut self,
-        id: IVec3,
-        view_cell: IVec3,
-        frame: u64,
-    ) -> Option<CellHandle> {
-        let ring = self.cpu.classify_ring(id, view_cell)?;
-
-        if !self.cpu.contains(id) {
-            match self.cpu.admit(id, ring, frame) {
-                cpu::residency::ResidencyDecision::Admit => {
-                    self.cpu.finish_generation(id);
-                    let contents = self.admit_contents(id);
-                    let bricks = contents.map().physical_brick_count();
-                    self.cpu.insert_cell(id, contents);
-                    let density = self.density_enabled_for(id);
-                    self.gpu.admit_cell(id, ring, density, bricks);
-                    self.allocations_dirty = true;
-                }
-
-                cpu::residency::ResidencyDecision::EvictAndAdmit(evict_id) => {
-                    if !self.unload_cell(evict_id).unwrap_or(false) {
-                        self.cpu.restore_admission(id, ring, evict_id, frame);
-                        return None;
-                    }
-                    self.cpu.finish_generation(id);
-                    let contents = self.admit_contents(id);
-                    let bricks = contents.map().physical_brick_count();
-                    self.cpu.insert_cell(id, contents);
-                    let density = self.density_enabled_for(id);
-                    self.gpu.admit_cell(id, ring, density, bricks);
-                    self.allocations_dirty = true;
-                }
-
-                cpu::residency::ResidencyDecision::Reject => {
-                    return None;
-                }
-            }
-        } else if self.cell_key(id).is_some() {
-            self.cpu.touch(id, ring, frame);
-        } else {
-            return None;
-        }
-
-        self.cpu.cell_handle(id)
-    }
-
-    /// Starts a CPU generation job without reserving residency or GPU memory.
-    pub fn begin_generation(&mut self, id: IVec3, view_cell: IVec3) -> Option<GenerationToken> {
-        if self.cpu.contains(id) {
-            return None;
-        }
-        self.cpu.begin_generation(id, view_cell)
-    }
-
-    /// Invalidates a queued or running generation job if its token is still current.
-    pub fn cancel_generation(&mut self, token: GenerationToken) -> bool {
-        self.cpu.cancel_generation(token)
-    }
-
-    /// Installs worker results serially, updating residency and GPU alloc metadata on the coordinator thread.
-    pub fn commit_generated_cells(
-        &mut self,
-        generated: impl IntoIterator<Item = GeneratedCell>,
-        view_cell: IVec3,
-        frame: u64,
-    ) -> Vec<GeneratedCellResult> {
-        let mut results = Vec::new();
-
-        for generated in generated {
-            let token = generated.token();
-            let id = token.id();
-
-            if !self.cpu.generation_is_current(token) {
-                results.push(GeneratedCellResult {
-                    id,
-                    status: GeneratedCellStatus::Stale,
-                });
-                continue;
-            }
-
-            self.cpu.finish_generation(id);
-
-            let Some(ring) = self.cpu.classify_ring(id, view_cell) else {
-                results.push(GeneratedCellResult {
-                    id,
-                    status: GeneratedCellStatus::OutsideResidency,
-                });
-                continue;
-            };
-
-            if self.cell_key(id).is_some() {
-                results.push(GeneratedCellResult {
-                    id,
-                    status: GeneratedCellStatus::AlreadyResident,
-                });
-                continue;
-            }
-
-            if self.cpu.has_pending_eviction(id) {
-                results.push(GeneratedCellResult {
-                    id,
-                    status: GeneratedCellStatus::EvictionPending,
-                });
-                continue;
-            }
-
-            let status = match self.cpu.admit(id, ring, frame) {
-                cpu::residency::ResidencyDecision::Admit => GeneratedCellStatus::Committed,
-                cpu::residency::ResidencyDecision::EvictAndAdmit(evict_id) => {
-                    if !self.unload_cell(evict_id).unwrap_or(false) {
-                        self.cpu.restore_admission(id, ring, evict_id, frame);
-                        results.push(GeneratedCellResult {
-                            id,
-                            status: GeneratedCellStatus::EvictionPending,
-                        });
-                        continue;
-                    }
-                    GeneratedCellStatus::Committed
-                }
-                cpu::residency::ResidencyDecision::Reject => {
-                    results.push(GeneratedCellResult {
-                        id,
-                        status: GeneratedCellStatus::RejectedByResidency,
-                    });
-                    continue;
-                }
-            };
-            let cell = generated.cell();
-            // Validate materials against stored palette on admission
-            for material in cell.map().used_material_ids() {
-                if let Err(reason) = self.palette.validate_material(material) {
-                    eprintln!(
-                        "Invalid material reference in cell {:?}: material {}, reason: {:?}",
-                        id, material, reason
-                    );
-                }
-            }
-            let physical_bricks = cell.map().physical_brick_count();
-            self.cpu.insert_cell(id, cell);
-            let density = self.density_enabled_for(id);
-            self.gpu.admit_cell(id, ring, density, physical_bricks);
-            self.allocations_dirty = true;
-            results.push(GeneratedCellResult { id, status });
-        }
-        results
-    }
-
-    /// Starts a CPU generation job for a whole vertical section. The section is classified in 2D XZ space.
-    pub fn begin_section_generation(
-        &mut self,
-        section: Section,
-        view_section: IVec2,
-        _frame: u64,
-    ) -> Option<SectionGeneration> {
-        if !self.external_residency {
-            self.cpu.classify_section(section.id, view_section)?;
-        }
-        let mut tokens = Vec::with_capacity(section.cell_count as usize);
-        for id in section.cell_ids() {
-            if self.cpu.contains(id) {
-                return None; // generate/evict the column as a unit
-            }
-            tokens.push(self.cpu.begin_generation_unchecked(id)?);
-        }
-        if tokens.is_empty() {
-            return None;
-        }
-        Some(SectionGeneration { section, tokens })
-    }
-
-    /// Commits worker results using section residency.
-    pub fn commit_generated_sections(
-        &mut self,
-        generated: impl IntoIterator<Item = GeneratedCell>,
-        _view_section: IVec2,
-        frame: u64,
-    ) -> Vec<GeneratedCellResult> {
-        let mut results = Vec::new();
-        for generated in generated {
-            let token = generated.token();
-            let id = token.id();
-            let section = Section {
-                id: section_of_cell(id),
-                y_base: id.y,
-                cell_count: SECTION_CELL_LAYERS,
-            };
-
-            if !self.cpu.generation_is_current(token) {
-                results.push(GeneratedCellResult {
-                    id,
-                    status: GeneratedCellStatus::Stale,
-                });
-                continue;
-            }
-            self.cpu.finish_generation(id);
-
-            // Use the ring pre-computed by the generation worker instead of re-classifying under the mutex.
-
-            let ring = if self.external_residency {
-                generated.ring().unwrap_or(0)
-            } else {
-                let Some(ring) = generated.ring() else {
-                    results.push(GeneratedCellResult {
-                        id,
-                        status: GeneratedCellStatus::OutsideResidency,
-                    });
-                    continue;
-                };
-                ring
-            };
-
-            if self.cell_key(id).is_some() {
-                results.push(GeneratedCellResult {
-                    id,
-                    status: GeneratedCellStatus::AlreadyResident,
-                });
-                continue;
-            }
-
-            if self.cpu.has_pending_eviction(id) {
-                results.push(GeneratedCellResult {
-                    id,
-                    status: GeneratedCellStatus::EvictionPending,
-                });
-                continue;
-            }
-
-            let status = if self.external_residency {
-                GeneratedCellStatus::Committed
-            } else {
-                match self
-                    .cpu
-                    .admit_section(section.id, ring, section.cell_count, frame)
-                {
-                    cpu::residency::SectionResidencyDecision::Admit => {
-                        GeneratedCellStatus::Committed
-                    }
-
-                    cpu::residency::SectionResidencyDecision::EvictAndAdmit(evicted_id) => {
-                        let evicted = Section {
-                            id: evicted_id,
-                            y_base: 0,
-                            cell_count: SECTION_CELL_LAYERS,
-                        };
-
-                        if !self.unload_section(evicted) {
-                            self.cpu
-                                .restore_section_admission(section.id, ring, evicted_id, frame);
-                            results.push(GeneratedCellResult {
-                                id,
-                                status: GeneratedCellStatus::EvictionPending,
-                            });
-                            continue;
-                        }
-
-                        GeneratedCellStatus::Committed
-                    }
-                    cpu::residency::SectionResidencyDecision::Reject => {
-                        results.push(GeneratedCellResult {
-                            id,
-                            status: GeneratedCellStatus::RejectedByResidency,
-                        });
-                        continue;
-                    }
-                }
-            };
-
-            let cell = generated.cell();
-            for material in cell.map().used_material_ids() {
-                if let Err(reason) = self.palette.validate_material(material) {
-                    eprintln!(
-                        "Invalid material reference in cell {:?}: material {}, reason: {:?}",
-                        id, material, reason
-                    );
-                }
-            }
-            let physical_bricks = cell.map().physical_brick_count();
-            self.cpu.insert_cell(id, cell);
-            let density = self.density_enabled_for(id);
-            self.gpu.admit_cell(id, ring, density, physical_bricks);
-            self.allocations_dirty = true;
-            results.push(GeneratedCellResult { id, status });
-        }
-        results
-    }
-
-    /// Starts a regeneration job for a resident cell (see
-    /// `commit_regenerated_cell`). The cell remains resident — and keeps
-    /// rendering its current contents — while the job runs. Returns `None`
-    /// when the cell is not resident.
-    pub fn begin_regeneration(&mut self, id: IVec3) -> Option<GenerationToken> {
-        if self.cell_key(id).is_none() {
-            return None;
-        }
-        self.cpu.begin_regeneration(id)
-    }
-
-    /// Installs a regeneration result by replacing a resident cell's
-    /// contents in place (same cell key; GPU allocation is re-admitted so
-    /// a missing allocation is created and flush-time growth covers a
-    /// larger brick count). Stale tokens and cells that left residency
-    /// since the job started are dropped without touching the store.
-    pub fn commit_regenerated_cell(&mut self, generated: GeneratedCell) -> GeneratedCellResult {
-        let token = generated.token();
-        let id = token.id();
-
-        if !self.cpu.generation_is_current(token) {
-            return GeneratedCellResult {
-                id,
-                status: GeneratedCellStatus::Stale,
-            };
-        }
-        self.cpu.finish_generation(id);
-
-        if self.cell_key(id).is_none() {
-            return GeneratedCellResult {
-                id,
-                status: GeneratedCellStatus::OutsideResidency,
-            };
-        }
-        if self.cpu.has_pending_eviction(id) {
-            return GeneratedCellResult {
-                id,
-                status: GeneratedCellStatus::EvictionPending,
-            };
-        }
-
-        let ring = generated.ring().unwrap_or(0);
-        let cell = generated.cell();
-        for material in cell.map().used_material_ids() {
-            if let Err(reason) = self.palette.validate_material(material) {
-                eprintln!(
-                    "Invalid material reference in cell {:?}: material {}, reason: {:?}",
-                    id, material, reason
-                );
-            }
-        }
-        let physical_bricks = cell.map().physical_brick_count();
-        if !self.cpu.replace_cell(id, cell) {
-            return GeneratedCellResult {
-                id,
-                status: GeneratedCellStatus::OutsideResidency,
-            };
-        }
-        let density = self.density_enabled_for(id);
-        // `entry().or_insert` in the allocator: a no-op for an existing
-        // allocation, creates one if the cell somehow had none.
-        self.gpu.admit_cell(id, ring, density, physical_bricks);
-        self.allocations_dirty = true;
-        GeneratedCellResult {
-            id,
-            status: GeneratedCellStatus::Replaced,
-        }
-    }
-
-    /// Reserves (or touches) a whole section and returns one handle per cell.
-    pub fn get_or_admit_section(
-        &mut self,
-        section: Section,
-        view_section: IVec2,
-        frame: u64,
-    ) -> Option<Vec<CellHandle>> {
-        let ring = self.cpu.classify_section(section.id, view_section)?;
-        if self.cpu.section_resident(section) {
-            self.cpu.touch_section(section.id, ring, frame);
-        } else {
-            match self
-                .cpu
-                .admit_section(section.id, ring, section.cell_count, frame)
-            {
-                cpu::residency::SectionResidencyDecision::Admit => {}
-
-                cpu::residency::SectionResidencyDecision::EvictAndAdmit(evicted_id) => {
-                    let evicted = Section {
-                        id: evicted_id,
-                        y_base: 0,
-                        cell_count: SECTION_CELL_LAYERS,
-                    };
-                    if !self.unload_section(evicted) {
-                        self.cpu
-                            .restore_section_admission(section.id, ring, evicted_id, frame);
-                        return None;
-                    }
-                }
-
-                cpu::residency::SectionResidencyDecision::Reject => return None,
-            }
-            for id in section.cell_ids() {
-                self.cpu.finish_generation(id);
-                let contents = self.admit_contents(id);
-                let bricks = contents.map().physical_brick_count();
-                self.cpu.insert_cell(id, contents);
-                let density = self.density_enabled_for(id);
-                self.gpu.admit_cell(id, ring, density, bricks);
-            }
-            self.allocations_dirty = true;
-        }
-        section
-            .cell_ids()
-            .iter()
-            .map(|&id| self.cpu.cell_handle(id))
-            .collect()
-    }
-
-    fn unload_section(&mut self, section: Section) -> bool {
-        let mut ok = true;
-        for id in section.cell_ids() {
-            if self.cell_key(id).is_some() && !self.unload_cell(id).unwrap_or(false) {
-                ok = false;
-            }
-        }
-        ok
-    }
-
-    /// Starts eviction. Logical residency and new work stop immediately; GPU ranges remain allocated until `process_evictions` completes.
-
-    pub fn begin_evict(&mut self, id: IVec3) -> Result<CellKey, BrickHubError> {
-        let ring = self
-            .gpu
-            .allocation(id)
-            .ok_or(BrickHubError::MissingAllocation(id))?
-            .get_ring();
-        let key = self.cpu.begin_evict(id, ring)?;
-        self.gpu.cancel_cell_migrations(key);
-        self.allocations_dirty = true;
-        Ok(key)
-    }
-
-    /// Completes evictions whose tracked GPU submissions have finished. This never blocks;
-    pub fn process_evictions(&mut self) -> Result<Vec<CellKey>, BrickHubError> {
-        let keys = self.cpu.pending_eviction_keys();
-        let mut completed = Vec::new();
-        let mut first_error = None;
-        for key in keys {
-            match self.gpu.complete_eviction(key) {
-                Ok(false) => continue,
-                Err(error) => {
-                    first_error.get_or_insert(BrickHubError::Gpu(error));
-                    continue;
-                }
-                Ok(true) => {}
-            }
-            self.cpu.complete_eviction(key);
-            completed.push(key);
-        }
-        if !completed.is_empty() {
-            self.allocations_dirty = true;
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        Ok(completed)
-    }
-
-    /// Convenience wrapper: starts eviction and polls completion once. Returns `false` while GPU work still uses cell.
-    pub fn unload_cell(&mut self, id: IVec3) -> Result<bool, BrickHubError> {
-        let key = if let Some(key) = self
-            .cpu
-            .pending_eviction_keys()
-            .into_iter()
-            .find(|key| key.id == id)
-        {
-            key
-        } else if !self.cpu.contains(id) {
-            return Ok(true);
-        } else {
-            self.begin_evict(id)?
-        };
-        self.process_evictions()?;
-        Ok(!self.cpu.has_pending_eviction_key(key))
-    }
-
     /// Returns the handles current at the time of the call. Callers must fetch them again after grow op.
     pub fn gpu_buffer_handles(&self) -> Option<GpuBufferHandles> {
         self.gpu.buffer_handles()
@@ -703,18 +304,39 @@ impl BrickHub {
         self.cpu.used_material_ids()
     }
 
-    /// Returns the current GPU allocation ranges for all resident cells.
-    pub fn gpu_cell_allocations(&self) -> Result<Vec<(IVec3, CellAllocation)>, BrickHubError> {
-        self.cpu
-            .resident_cell_ids()?
+    /// Returns the current GPU allocation ranges for all resident cells,
+    /// with each cell's stable descriptor ordinal (assigned at admission,
+    /// freed on eviction — see `DeviceAllocator`).
+    ///
+    /// Computed as the allocator's own allocation map intersected with
+    /// CPU directory residency, minus pending-eviction cells: no
+    /// per-cell slot locks and no sort (~3.7k lock acquisitions were
+    /// previously spent per call). The returned order is allocator map
+    /// order and is **unspecified** — consumers must not depend on it
+    /// (the renderer's allocations fingerprint is order-independent).
+    /// A directory-resident cell with no GPU allocation yet (committed
+    /// but not yet flushed/admitted, or quarantined) is skipped rather
+    /// than erroring.
+    pub fn gpu_cell_allocations(&self) -> Result<Vec<(IVec3, CellAllocation, u32)>, BrickHubError> {
+        let pending_eviction: HashSet<IVec3> = self
+            .cpu
+            .ledger
+            .pending_eviction_keys()
             .into_iter()
-            .map(|id| {
-                self.gpu
-                    .allocation(id)
-                    .map(|allocation| (id, allocation))
-                    .ok_or(BrickHubError::MissingAllocation(id))
-            })
-            .collect()
+            .map(|key| key.id)
+            .collect();
+        let mut allocations = Vec::new();
+        for (id, allocation) in self.gpu.allocated_cells() {
+            if pending_eviction.contains(&id) || !self.cpu.directory.has_resident_slot(id) {
+                continue;
+            }
+            let ordinal = self
+                .gpu
+                .ordinal(id)
+                .ok_or(BrickHubError::MissingAllocation(id))?;
+            allocations.push((id, allocation, ordinal));
+        }
+        Ok(allocations)
     }
 
     pub fn set_look_at(&mut self, look_at: Option<Vec3>) {
@@ -725,423 +347,62 @@ impl BrickHub {
         self.cpu.cell_key(id)
     }
 
-    /// Edits a resident cell's density in place, reclassifies its bricks, and marks dirty.
-    pub fn edit_cell(
-        &mut self,
-        id: IVec3,
-        view_cell: IVec3,
-        edit: impl FnOnce(&mut DensityField),
-        material: MaterialID,
-        options: DensityClassifyOptions,
-    ) -> Result<(), BrickHubError> {
-        let handle = self
-            .get_or_admit_cell(id, view_cell, 0)
-            .ok_or(BrickHubError::MissingCell(id))?;
-        // Undo before-image (density included: this entry point always
-        // writes density). Captured before the mutation under a read lock;
-        // dropped if the cell turns out inaccessible.
-        let captured = if self.undo_enabled() {
-            handle
-                .with(|cell| cell.capture_before_image(true))
-                .ok()
-                .map(|image| CellBeforeImage { cell: id, image })
-        } else {
-            None
-        };
-        handle
-            .with_mut(|cell| {
-                cell.apply_density_edit(edit, material, options);
-            })
-            .map_err(BrickHubError::CellAccess)?;
-        // Brick and index ranges may have been reallocated by the rebuild.
-        self.allocations_dirty = true;
-        if let Some(image) = captured {
-            self.record_undo_frame(UndoFrame { cells: vec![image] });
-        }
-        Ok(())
-    }
-
     /// The uniform tile covering a cell, if its directory slot (or whole
     /// node region) holds one. Resident cells have no tile.
     pub fn cell_tile(&self, id: IVec3) -> Option<CellTile> {
-        self.cpu.tile_at(id)
+        self.cpu.directory.tile_at(id)
     }
 
-    /// Fills a cell-coordinate range with a uniform [`CellTile`] in the
-    /// CellManagerNode directory, without allocating resident cells:
-    /// whole 16³ node regions become single root entries, partial regions
-    /// write per-cell slots. Resident cells in the range are evicted
-    /// first (GPU unload attempted synchronously); cells whose eviction
-    /// cannot complete immediately are left untouched and counted as
-    /// deferred in the report. Tiles are not resident content — they
-    /// materialize on admission (`get_or_admit_cell`) and are superseded
-    /// by generation commits. Tile fills are directory mutations, not
-    /// edits: they are not recorded in undo history.
-    pub fn fill_tiles(
-        &mut self,
-        min: IVec3,
-        max: IVec3,
-        tile: CellTile,
-    ) -> Result<TileFillReport, BrickHubError> {
-        let min = min.min(max);
-        let max = min.max(max);
-        let node_min = crate::cpu::node_coord_of(min);
-        let node_max = crate::cpu::node_coord_of(max);
-        let mut report = TileFillReport::default();
-
-        for nz in node_min.z..=node_max.z {
-            for ny in node_min.y..=node_max.y {
-                for nx in node_min.x..=node_max.x {
-                    let coord = IVec3::new(nx, ny, nz);
-                    let cell_lo = coord * crate::cpu::NODE_AXIS_CELLS;
-                    let cell_hi = cell_lo + IVec3::splat(crate::cpu::NODE_AXIS_CELLS - 1);
-                    let full_node = min.x <= cell_lo.x
-                        && min.y <= cell_lo.y
-                        && min.z <= cell_lo.z
-                        && max.x >= cell_hi.x
-                        && max.y >= cell_hi.y
-                        && max.z >= cell_hi.z;
-                    if full_node {
-                        let mut deferred = 0u64;
-                        for id in self.cpu.resident_ids_in_node(coord) {
-                            match self.unload_cell(id)? {
-                                true => report.cells_evicted += 1,
-                                false => deferred += 1,
-                            }
-                        }
-                        if deferred > 0 {
-                            report.cells_deferred += deferred;
-                            continue;
-                        }
-                        self.cpu.set_root_uniform(coord, tile);
-                        report.cells_tiled += 4096;
-                    } else {
-                        let lo = min.max(cell_lo);
-                        let hi = max.min(cell_hi);
-                        for z in lo.z..=hi.z {
-                            for y in lo.y..=hi.y {
-                                for x in lo.x..=hi.x {
-                                    let id = IVec3::new(x, y, z);
-                                    if self.cpu.contains(id) {
-                                        match self.unload_cell(id)? {
-                                            true => report.cells_evicted += 1,
-                                            false => {
-                                                report.cells_deferred += 1;
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                    self.cpu.set_tile(id, tile);
-                                    report.cells_tiled += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if report.cells_evicted > 0 {
-            self.allocations_dirty = true;
-        }
-        Ok(report)
+    /// Every tile-covered cell in the directory (see `cell_tile` for the
+    /// per-cell query). Enumerated from the directory's occupied slots,
+    /// so cost is proportional to tiled content, not bounding volume.
+    pub fn tile_cells(&self) -> Vec<(IVec3, CellTile)> {
+        self.cpu.directory.tile_cells()
     }
 
-    /// Applies world-space edits as one hub operation over their covered cells.
-
-    pub fn apply_edits(&mut self, edits: &[Box<dyn Edit>]) -> Result<EditReport, BrickHubError> {
-        // Pass 1: enumerate covered cells per edit. Missing cells are
-        // reported in the original edit-major order; resident cells are
-        // grouped (first-appearance order) with one handle resolution each.
-        struct CellGroup {
-            handle: CellHandle,
-            edits: Vec<(usize, usize)>, // (edit index, covered position)
-        }
-        let mut report = EditReport::default();
-        let mut groups: std::collections::HashMap<IVec3, CellGroup> =
-            std::collections::HashMap::new();
-        let mut cell_order: Vec<IVec3> = Vec::new();
-        let mut covered_per_edit: Vec<Vec<IVec3>> = Vec::with_capacity(edits.len());
-        let mut touched_flags: Vec<Vec<bool>> = Vec::with_capacity(edits.len());
-
-        for (ei, edit) in edits.iter().enumerate() {
-            // Region edits prune covered-cell enumeration through the
-            // residency summary tree (missing volume arrives aggregated);
-            // region-less edits enumerate covered cells as before.
-            let covered = match edit.region() {
-                Some((rmin, rmax)) => {
-                    let (candidates, regions, count) =
-                        self.cpu.resident_cells_in_region(rmin, rmax);
-                    report.missing_regions.extend(regions);
-                    report.missing_count += count;
-                    candidates
-                }
-                None => edit.covered_cells(),
-            };
-            let flags = vec![false; covered.len()];
-            for (pos, &id) in covered.iter().enumerate() {
-                if let Some(group) = groups.get_mut(&id) {
-                    group.edits.push((ei, pos));
-                    continue;
-                }
-                match self.cpu.cell_handle(id) {
-                    Some(handle) => {
-                        cell_order.push(id);
-                        groups.insert(
-                            id,
-                            CellGroup {
-                                handle,
-                                edits: vec![(ei, pos)],
-                            },
-                        );
-                    }
-                    None => {
-                        report.missing_count += 1;
-                        report.missing_regions.push(MissingRegion::single(id));
-                    }
-                }
-            }
-            covered_per_edit.push(covered);
-            touched_flags.push(flags);
-        }
-
-        // Pass 2: apply per cell under one lock, in slice order for that
-        // cell. Density writes defer their rebuild (finish_batched) until
-        // the next non-density edit on the cell or the end of its list, so
-        // consecutive density edits rebuild once. Touched flags are
-        // recorded per (edit, covered position) for exact-order emission.
-        // Each cell's undo before-image is captured before it mutates
-        // (density words included when any of its edits is a density
-        // write) and kept only if an edit actually touches the cell.
-        let undo_enabled = self.undo_enabled();
-        let mut undo_cells: Vec<CellBeforeImage> = Vec::new();
-        for id in &cell_order {
-            let group = groups.get_mut(id).expect("grouped cell");
-            let cell_edits = std::mem::take(&mut group.edits);
-            let handle = &group.handle;
-            let captured = if undo_enabled {
-                let include_density = cell_edits
-                    .iter()
-                    .any(|&(ei, _)| edits[ei].is_density_write());
-                handle
-                    .with(|cell| cell.capture_before_image(include_density))
-                    .ok()
-                    .map(|image| CellBeforeImage { cell: *id, image })
-            } else {
-                None
-            };
-            handle
-                .with_mut(|cell| {
-                    let mut pending: Vec<usize> = Vec::new();
-                    for &(ei, pos) in &cell_edits {
-                        let edit = &edits[ei];
-                        if !pending.is_empty() && !edit.is_density_write() {
-                            for p in pending.drain(..) {
-                                edits[p].finish_batched(*id, cell);
-                            }
-                            cell.intern_bricks();
-                        }
-                        let touched = edit.apply_batched(*id, cell);
-                        touched_flags[ei][pos] = touched;
-                        if touched && edit.is_density_write() {
-                            pending.push(ei);
-                        }
-                    }
-                    if !pending.is_empty() {
-                        for p in pending.drain(..) {
-                            edits[p].finish_batched(*id, cell);
-                        }
-                        cell.intern_bricks();
-                    }
-                })
-                .map_err(BrickHubError::CellAccess)?;
-            if let Some(image) = captured {
-                let cell_touched = cell_edits.iter().any(|&(ei, pos)| touched_flags[ei][pos]);
-                if cell_touched {
-                    undo_cells.push(image);
-                }
-            }
-        }
-
-        // Pass 3: emit touched in the original edit-major order.
-        let mut any_touched = false;
-        for (ei, covered) in covered_per_edit.iter().enumerate() {
-            for (pos, &id) in covered.iter().enumerate() {
-                if touched_flags[ei][pos] {
-                    report.touched.push(id);
-                    any_touched = true;
-                }
-            }
-        }
-        if any_touched {
-            // Brick and index ranges may have been reallocated by the rebuild.
-            self.allocations_dirty = true;
-        }
-        if !undo_cells.is_empty() {
-            self.record_undo_frame(UndoFrame { cells: undo_cells });
-        }
-        Ok(report)
+    /// Monotonic counter of tile-content changes (writes, root fills,
+    /// supersedes on insert, removals). Consumers caching tile-derived
+    /// state (e.g. the renderer's GPU directory states) key validity
+    /// on this value: unchanged generation ⇒ cached state still exact.
+    pub fn tile_generation(&self) -> u64 {
+        self.cpu.directory.tile_generation()
     }
 
-    /// Effective undo-history ceiling in bytes (see the `undo` module).
-    fn effective_undo_limit(&self) -> usize {
-        self.undo_limit_bytes
-            .unwrap_or(undo::DEFAULT_UNDO_LIMIT_BYTES)
+    /// True when at least one cell is resident (cheap emptiness probe
+    /// that avoids listing and locking every resident cell).
+    pub fn has_resident_cells(&self) -> bool {
+        self.cpu.directory.has_any_resident()
     }
 
-    fn undo_enabled(&self) -> bool {
-        self.effective_undo_limit() > 0
+    /// Monotonic counter of directory-membership changes (resident
+    /// inserts, eviction removals, tile writes/clears, root fills).
+    /// Consumers reconcile residency snapshots only when this moves.
+    pub fn residency_generation(&self) -> u64 {
+        self.cpu.directory.residency_generation()
     }
 
-    /// Sets the undo-history byte budget across the undo+redo stacks.
-    /// `0` disables recording (and clears any retained history). Lowering
-    /// the limit evicts the oldest undo frames immediately.
-    pub fn set_undo_limit(&mut self, limit_bytes: usize) {
-        self.undo_limit_bytes = Some(limit_bytes);
-        while self.undo_bytes > limit_bytes {
-            if let Some(old) = self.undo_stack.pop_front() {
-                let bytes = old.byte_size();
-                self.undo_bytes = self.undo_bytes.saturating_sub(bytes);
-            } else {
-                // Oldest redo frames are dropped whole-history last-resort:
-                // redo is a stack, so evict from its bottom.
-                if self.redo_stack.is_empty() {
-                    break;
-                }
-                let old = self.redo_stack.remove(0);
-                let bytes = old.byte_size();
-                self.undo_bytes = self.undo_bytes.saturating_sub(bytes);
-            }
+    /// One consistent residency snapshot: resident cell ids (from the
+    /// section index — no slot locks), the tile enumeration (shared
+    /// `Arc` until the tile generation moves), and the residency epoch
+    /// the snapshot was taken at. This is the single source of truth
+    /// for "which cells exist"; consumers diff successive snapshots
+    /// instead of mirroring residency by hand.
+    pub fn residency_snapshot(&self) -> ResidencySnapshot {
+        ResidencySnapshot {
+            epoch: self.cpu.directory.residency_generation(),
+            resident: self.cpu.resident_snapshot_ids(),
+            tiles: self.cpu.directory.cached_tile_cells(),
         }
     }
 
-    /// Current undo-history budget in bytes.
-    pub fn undo_limit(&self) -> usize {
-        self.effective_undo_limit()
-    }
-
-    /// Number of undoable edit batches currently retained.
-    pub fn undo_depth(&self) -> usize {
-        self.undo_stack.len()
-    }
-
-    /// Number of redoable steps currently retained.
-    pub fn redo_depth(&self) -> usize {
-        self.redo_stack.len()
-    }
-
-    /// Approximate heap bytes retained by undo+redo before-images.
-    pub fn undo_history_bytes(&self) -> usize {
-        self.undo_bytes
-    }
-
-    /// Drops all undo/redo history.
-    pub fn clear_undo_history(&mut self) {
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.undo_bytes = 0;
-    }
-
-    /// Records one batch's before-images. A new edit invalidates redo;
-    /// pushing evicts oldest undo frames until the frame fits the budget,
-    /// and a frame larger than the whole budget is not recorded.
-    fn record_undo_frame(&mut self, frame: UndoFrame) {
-        if !self.redo_stack.is_empty() {
-            let redo_bytes: usize = self.redo_stack.iter().map(UndoFrame::byte_size).sum();
-            self.undo_bytes = self.undo_bytes.saturating_sub(redo_bytes);
-            self.redo_stack.clear();
-        }
-        let limit = self.effective_undo_limit();
-        let frame_bytes = frame.byte_size();
-        if limit == 0 || frame_bytes > limit {
-            return;
-        }
-        while self.undo_bytes + frame_bytes > limit {
-            match self.undo_stack.pop_front() {
-                Some(old) => {
-                    let bytes = old.byte_size();
-                    self.undo_bytes = self.undo_bytes.saturating_sub(bytes);
-                }
-                None => break,
-            }
-        }
-        self.undo_bytes += frame_bytes;
-        self.undo_stack.push_back(frame);
-    }
-
-    /// Restores one frame's before-images into resident cells, returning
-    /// the report and the counter-images (pre-restore state) for the
-    /// opposite history stack. Cells that are no longer resident are
-    /// skipped and reported.
-    fn restore_undo_frame(&mut self, frame: UndoFrame) -> (undo::UndoReport, Vec<CellBeforeImage>) {
-        let mut report = undo::UndoReport::default();
-        let mut counter: Vec<CellBeforeImage> = Vec::new();
-        for cell_image in frame.cells {
-            let id = cell_image.cell;
-            let Some(handle) = self.cpu.cell_handle(id) else {
-                report.skipped.push(id);
-                continue;
-            };
-            // Counter-image captures the about-to-be-overwritten state so
-            // the opposite direction (redo of an undo) can restore it.
-            // Density is included iff the image being restored carries it,
-            // keeping counter-image sizes symmetric with their frames.
-            let include_density = cell_image.image.has_density();
-            let current = handle
-                .with(|cell| cell.capture_before_image(include_density))
-                .ok();
-            match handle.with_mut(|cell| cell.restore_before_image(cell_image.image)) {
-                Ok(()) => {
-                    report.restored.push(id);
-                    if let Some(image) = current {
-                        counter.push(CellBeforeImage { cell: id, image });
-                    }
-                }
-                Err(_) => report.skipped.push(id),
-            }
-        }
-        if !report.restored.is_empty() {
-            // Brick/index ranges may have been reallocated by the restore.
-            self.allocations_dirty = true;
-        }
-        (report, counter)
-    }
-
-    /// Undoes the most recent recorded edit batch. Returns `None` when
-    /// there is nothing to undo.
-    pub fn undo(&mut self) -> Option<undo::UndoReport> {
-        let frame = self.undo_stack.pop_back()?;
-        let bytes = frame.byte_size();
-        self.undo_bytes = self.undo_bytes.saturating_sub(bytes);
-        let (report, counter) = self.restore_undo_frame(frame);
-        if !counter.is_empty() {
-            // Counter-frame joins redo if it fits the shared budget;
-            // otherwise this step simply has no redo recorded.
-            let redo_frame = UndoFrame { cells: counter };
-            let redo_bytes = redo_frame.byte_size();
-            if self.undo_bytes + redo_bytes <= self.effective_undo_limit() {
-                self.undo_bytes += redo_bytes;
-                self.redo_stack.push(redo_frame);
-            }
-        }
-        Some(report)
-    }
-
-    /// Redoes the most recently undone edit batch. Returns `None` when
-    /// there is nothing to redo.
-    pub fn redo(&mut self) -> Option<undo::UndoReport> {
-        let frame = self.redo_stack.pop()?;
-        let bytes = frame.byte_size();
-        self.undo_bytes = self.undo_bytes.saturating_sub(bytes);
-        let (report, counter) = self.restore_undo_frame(frame);
-        if !counter.is_empty() {
-            let undo_frame = UndoFrame { cells: counter };
-            let undo_bytes = undo_frame.byte_size();
-            if self.undo_bytes + undo_bytes <= self.effective_undo_limit() {
-                self.undo_bytes += undo_bytes;
-                self.undo_stack.push_back(undo_frame);
-            }
-        }
-        Some(report)
+    /// Clears every uniform tile slot in one x/z section column (any y),
+    /// splitting root-uniform nodes as needed. Resident cells are never
+    /// touched. Returns the number of tile cells cleared. Streams call
+    /// this when a section leaves their hysteresis band so abandoned
+    /// tiles do not accumulate in the directory (and in downstream
+    /// bounding volumes derived from tile states).
+    pub fn clear_tiles_for_section(&mut self, section: IVec2) -> usize {
+        self.cpu.directory.clear_tiles_for_section(section)
     }
 
     /// Associates a submitted render/compute operation with every cell whose GPU allocation it references.
@@ -1157,6 +418,39 @@ impl BrickHub {
         let validation = self.cpu.validate_gpu_uses(cells);
         self.gpu.track_gpu_use(cells, completion);
         validation
+    }
+
+    /// Flushes pending uploads and captures one consistent snapshot for
+    /// table serialization: post-flush allocations (compaction/growth
+    /// inside the flush may have re-based ranges), their order-independent
+    /// fingerprint, the shared tile enumeration, the current palette
+    /// bytes, and the GPU buffer handles — all read under this call (the
+    /// caller still holds whatever lock serializes hub access, so the
+    /// snapshot is atomic w.r.t. concurrent commits).
+    ///
+    /// On success the allocations-dirty flag is cleared (the snapshot
+    /// covers everything flushed); on any error it stays set so the next
+    /// call retries the whole capture. The fingerprint folds allocations
+    /// only (seeded with the count, `mix_u64_entry` per entry over
+    /// id/bases/counts/ordinal); consumers fold their own overlay state
+    /// (e.g. coarse/in-flight directory states) into it.
+    pub fn flush_snapshot(&mut self, gpu: &dyn GpuDevice) -> Result<FlushSnapshot, BrickHubError> {
+        self.flush(gpu)?;
+        let allocations = self.gpu_cell_allocations()?;
+        let Some(handles) = self.gpu_buffer_handles() else {
+            return Err(BrickHubError::Gpu(sns_helper::prelude::GpuError::Backend(
+                "GPU buffers not yet created at flush snapshot".into(),
+            )));
+        };
+        let snapshot = FlushSnapshot {
+            allocations_fingerprint: allocations_fingerprint(&allocations),
+            allocations,
+            tiles: self.cpu.directory.cached_tile_cells(),
+            palette_bytes: self.palette.to_le_bytes(),
+            handles,
+        };
+        self.clear_allocations_dirty();
+        Ok(snapshot)
     }
 
     /// Coordinates CPU snapshots with the GPU store while keeping the public API stable.
@@ -1188,7 +482,9 @@ impl BrickHub {
 #[cfg(test)]
 mod edit_tests {
     use super::*;
-    use crate::sources::{CellHeightfield, ComposeOp, DensityComposer};
+    use crate::cell::{GeneratedCell, GeneratedCellStatus};
+    use crate::generation::density::DensityClassifyOptions;
+    use crate::generation::sources::{CellHeightfield, ComposeOp, DensityComposer};
     use bevy_math::{IVec2, IVec3, UVec3};
 
     #[test]
@@ -1206,7 +502,7 @@ mod edit_tests {
             let generation = hub
                 .begin_section_generation(Section::new(*section_id), view, 0)
                 .expect("generation starts");
-            let ring = crate::cpu::residency::classify_section(*section_id, view, None);
+            let ring = crate::residency::classify_section(*section_id, view, None);
             let res = hub.commit_generated_sections(
                 [GeneratedCell::new(
                     generation.primary_token(),
@@ -1230,11 +526,595 @@ mod edit_tests {
     }
 
     #[test]
+    fn multi_layer_section_generation_commits_every_token_with_its_extent() {
+        let mut hub = BrickHub::new();
+        hub.set_external_residency(true);
+        let view = IVec2::ZERO;
+        // A variable-height column: three stacked cells not starting at y=0.
+        let section = Section::with_layers(IVec2::new(2, -1), -1, 3);
+        let generation = hub
+            .begin_section_generation(section, view, 0)
+            .expect("generation starts");
+        assert_eq!(generation.tokens.len(), 3);
+        let ring = crate::residency::classify_section(section.id, view, None);
+
+        for token in &generation.tokens {
+            let res = hub.commit_generated_sections(
+                [GeneratedCell::new(*token, BrickHubCell::default(), ring)],
+                view,
+                0,
+            );
+            assert_eq!(res[0].status, GeneratedCellStatus::Committed);
+        }
+
+        // Every cell of the issued stack is resident, and the admitted
+        // extent is the issued one (not the default layer count).
+        for cell in section.cell_ids() {
+            assert!(hub.cell_key(cell).is_some(), "cell {cell:?} not resident");
+        }
+        assert_eq!(hub.section_extents[&section.id], section);
+    }
+
+    #[test]
+    fn edits_materialize_tile_cells_instead_of_reporting_missing() {
+        use crate::material::allocator::solid_material;
+        use crate::modifiers::{Edit, VoxelBoxEdit};
+        use bevy_math::Vec3;
+
+        let mut hub = BrickHub::new();
+        hub.set_external_residency(true);
+        let stone = solid_material(2).unwrap();
+        let dirt = solid_material(1).unwrap();
+
+        // A deep solid-tile cell under a resident band cell (same section,
+        // the shape the stream writes), and an air-tile cell beside it.
+        let solid_cell = IVec3::new(0, -1, 0);
+        let air_cell = IVec3::new(1, 0, 0);
+        hub.fill_tiles(solid_cell, solid_cell, CellTile::Solid(stone))
+            .unwrap();
+        hub.fill_tiles(air_cell, air_cell, CellTile::Air).unwrap();
+        assert!(
+            hub.get_or_admit_cell(IVec3::new(0, 0, 0), IVec3::ZERO, 0)
+                .is_some()
+        );
+
+        // Region edit stamping dirt into the solid tile's bottom brick.
+        let stamp = VoxelBoxEdit::new(
+            Vec3::new(0.0, -64.0, 0.0),
+            Vec3::new(7.0, -57.0, 7.0),
+            dirt,
+            0,
+        );
+        let report = hub
+            .apply_edits(&[Arc::new(stamp) as Arc<dyn Edit>])
+            .unwrap();
+        assert_eq!(report.missing_count, 0, "tile cell must not report missing");
+        assert!(report.touched.contains(&solid_cell));
+        assert!(
+            hub.cell_key(solid_cell).is_some(),
+            "tile cell materialized resident"
+        );
+        let handle = hub.cpu.cell_handle(solid_cell).unwrap();
+        // Stamped voxel reads dirt; untouched voxels read the tile's stone.
+        assert_eq!(
+            handle
+                .with(|cell| cell.map().voxel_material(UVec3::new(0, 0, 0)))
+                .unwrap(),
+            Some(dirt)
+        );
+        assert_eq!(
+            handle
+                .with(|cell| cell.map().voxel_material(UVec3::new(0, 40, 0)))
+                .unwrap(),
+            Some(stone)
+        );
+
+        // Stamping into an air tile materializes an otherwise-empty cell.
+        let stamp_air = VoxelBoxEdit::new(
+            Vec3::new(64.0, 0.0, 0.0),
+            Vec3::new(71.0, 7.0, 7.0),
+            dirt,
+            0,
+        );
+        let report = hub
+            .apply_edits(&[Arc::new(stamp_air) as Arc<dyn Edit>])
+            .unwrap();
+        assert_eq!(report.missing_count, 0);
+        let handle = hub.cpu.cell_handle(air_cell).unwrap();
+        assert_eq!(
+            handle
+                .with(|cell| cell.map().voxel_material(UVec3::new(0, 0, 0)))
+                .unwrap(),
+            Some(dirt)
+        );
+        assert_eq!(
+            handle
+                .with(|cell| cell.map().voxel_material(UVec3::new(0, 40, 0)))
+                .unwrap(),
+            None,
+            "air tile materializes empty outside the stamp"
+        );
+    }
+
+    #[test]
+    fn fill_tiles_auto_collapses_a_fully_uniform_node() {
+        use crate::material::allocator::solid_material;
+
+        let mut hub = BrickHub::new();
+        hub.set_external_residency(true);
+        let stone = solid_material(2).unwrap();
+        // Fill node (0,0,0) one cell at a time: the last write must
+        // collapse the node into a root uniform entry.
+        for z in 0..16 {
+            for y in 0..16 {
+                for x in 0..16 {
+                    let cell = IVec3::new(x, y, z);
+                    hub.fill_tiles(cell, cell, CellTile::Solid(stone)).unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            hub.cell_tile(IVec3::new(15, 15, 15)),
+            Some(CellTile::Solid(stone))
+        );
+        // Overwriting one cell splits the root entry again and leaves
+        // its neighbours on the collapsed tile.
+        hub.fill_tiles(IVec3::new(3, 3, 3), IVec3::new(3, 3, 3), CellTile::Air)
+            .unwrap();
+        assert_eq!(hub.cell_tile(IVec3::new(3, 3, 3)), Some(CellTile::Air));
+        assert_eq!(
+            hub.cell_tile(IVec3::new(4, 3, 3)),
+            Some(CellTile::Solid(stone))
+        );
+    }
+
+    fn commit_solid_cell(hub: &mut BrickHub, cell_id: IVec3, material: MaterialID) {
+        let token = hub
+            .begin_generation(cell_id, cell_id)
+            .expect("generation starts");
+        let ring = crate::residency::classify_ring(cell_id, cell_id, None);
+        let results = hub.commit_generated_cells(
+            [GeneratedCell::new(
+                token,
+                BrickHubCell::solid(material),
+                ring,
+            )],
+            cell_id,
+            0,
+        );
+        assert_eq!(results[0].status, GeneratedCellStatus::Committed);
+    }
+
+    fn voxel_at(hub: &BrickHub, cell: IVec3, voxel: UVec3) -> Option<MaterialID> {
+        let handle = hub.cpu.cell_handle(cell)?;
+        handle
+            .with(|c| c.map().voxel_material(voxel))
+            .ok()
+            .flatten()
+    }
+
+    #[test]
+    fn journaled_remove_replays_on_generation_commit_and_undoes() {
+        use crate::material::allocator::solid_material;
+        use crate::modifiers::{Edit, VoxelRemoveEdit};
+        use bevy_math::Vec3;
+
+        let mut hub = BrickHub::new();
+        hub.set_external_residency(true);
+        let stone = solid_material(2).unwrap();
+        let cell = IVec3::ZERO;
+
+        // Edit an ungenerated area: queued, not dropped.
+        let remove = VoxelRemoveEdit::new(Vec3::ZERO, Vec3::splat(7.0));
+        let report = hub
+            .apply_edits(&[Arc::new(remove) as Arc<dyn Edit>])
+            .unwrap();
+        assert_eq!(report.journaled_count, 1);
+        assert_eq!(report.missing_count, 1);
+        assert_eq!(hub.pending_edit_count(), 1);
+
+        // Generation lands the pristine solid cell; the journal replays.
+        commit_solid_cell(&mut hub, cell, stone);
+        assert_eq!(hub.pending_edit_count(), 0);
+        assert_eq!(
+            voxel_at(&hub, cell, UVec3::new(0, 0, 0)),
+            None,
+            "replayed removal"
+        );
+        assert_eq!(
+            voxel_at(&hub, cell, UVec3::new(8, 8, 8)),
+            Some(stone),
+            "outside the removal box stays solid"
+        );
+
+        // Undo restores the pre-edit (pristine generated) state; redo replays.
+        assert!(hub.undo().is_some());
+        assert_eq!(voxel_at(&hub, cell, UVec3::new(0, 0, 0)), Some(stone));
+        assert!(hub.redo().is_some());
+        assert_eq!(voxel_at(&hub, cell, UVec3::new(0, 0, 0)), None);
+    }
+
+    #[test]
+    fn journaled_edit_survives_eviction_and_regeneration() {
+        use crate::material::allocator::solid_material;
+        use crate::modifiers::{Edit, VoxelRemoveEdit};
+        use bevy_math::Vec3;
+
+        let mut hub = BrickHub::new();
+        hub.set_external_residency(true);
+        let stone = solid_material(2).unwrap();
+        let cell = IVec3::ZERO;
+        commit_solid_cell(&mut hub, cell, stone);
+        assert_eq!(voxel_at(&hub, cell, UVec3::new(0, 0, 0)), Some(stone));
+
+        hub.begin_evict(cell).unwrap();
+        hub.process_evictions().unwrap();
+        assert!(hub.cell_key(cell).is_none(), "cell evicted");
+
+        let remove = VoxelRemoveEdit::new(Vec3::ZERO, Vec3::splat(7.0));
+        let report = hub
+            .apply_edits(&[Arc::new(remove) as Arc<dyn Edit>])
+            .unwrap();
+        assert_eq!(report.journaled_count, 1);
+
+        commit_solid_cell(&mut hub, cell, stone);
+        assert_eq!(voxel_at(&hub, cell, UVec3::new(0, 0, 0)), None);
+        assert_eq!(voxel_at(&hub, cell, UVec3::new(8, 8, 8)), Some(stone));
+    }
+
+    #[test]
+    fn snapshot_ranges_stay_in_bounds_after_removal_shrinks_bricks() {
+        use crate::material::allocator::solid_material;
+
+        let mut hub = BrickHub::new();
+        hub.set_external_residency(true);
+        let stone = solid_material(2).unwrap();
+        let cell = IVec3::ZERO;
+        commit_solid_cell(&mut hub, cell, stone);
+
+        // Remove every voxel of several bricks before any flush: the
+        // brick vec shrinks below the classify-time dirty range end.
+        let handle = hub.cpu.cell_handle(cell).unwrap();
+        handle
+            .with_mut(|c| {
+                for y in 0..24 {
+                    for x in 0..24 {
+                        for z in 0..8 {
+                            c.remove(UVec3::new(x, y, z));
+                        }
+                    }
+                }
+            })
+            .unwrap();
+
+        let snapshots = hub.cpu.snapshot_uploads().unwrap();
+        let snapshot = snapshots
+            .iter()
+            .find(|s| s.id == cell)
+            .expect("cell has pending uploads");
+        let (bricks_now, materials_now) = handle
+            .with(|c| {
+                (
+                    c.map().physical_brick_count(),
+                    c.map().material_element_count(),
+                )
+            })
+            .unwrap();
+        for range in &snapshot.ranges {
+            // The flush upload slices by these ranges; they must have
+            // been clamped to the shrunken vec lengths at snapshot time.
+            match range.storage {
+                crate::cell::delta::StorageType::Brick => {
+                    assert!(
+                        range.to <= bricks_now,
+                        "brick range {}..{} out of bounds (len {bricks_now})",
+                        range.from,
+                        range.to
+                    );
+                }
+                crate::cell::delta::StorageType::Material => {
+                    assert!(
+                        range.to <= materials_now,
+                        "material range {}..{} out of bounds (len {materials_now})",
+                        range.from,
+                        range.to
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn journal_bound_evicts_oldest_first() {
+        use crate::material::allocator::solid_material;
+        use crate::modifiers::{Edit, VoxelRemoveEdit};
+        use bevy_math::Vec3;
+
+        let mut hub = BrickHub::new();
+        hub.set_external_residency(true);
+        hub.set_pending_edit_limit(2);
+        let stone = solid_material(2).unwrap();
+
+        let cells = [IVec3::ZERO, IVec3::new(5, 0, 0), IVec3::new(9, 0, 0)];
+        for cell in cells {
+            let x = cell.x as f32 * 64.0;
+            let remove = VoxelRemoveEdit::new(Vec3::new(x, 0.0, 0.0), Vec3::new(x, 0.0, 0.0));
+            let report = hub
+                .apply_edits(&[Arc::new(remove) as Arc<dyn Edit>])
+                .unwrap();
+            assert_eq!(report.journaled_count, 1);
+        }
+        assert_eq!(hub.pending_edit_count(), 2, "bound holds at two entries");
+
+        for cell in cells {
+            commit_solid_cell(&mut hub, cell, stone);
+        }
+        // The oldest entry (first cell) was evicted: its voxel survives.
+        assert_eq!(voxel_at(&hub, cells[0], UVec3::ZERO), Some(stone));
+        assert_eq!(voxel_at(&hub, cells[1], UVec3::ZERO), None);
+        assert_eq!(voxel_at(&hub, cells[2], UVec3::ZERO), None);
+    }
+
+    #[test]
+    fn tile_cells_enumerates_directory_tiles() {
+        use crate::material::allocator::solid_material;
+
+        let mut hub = BrickHub::new();
+        hub.set_external_residency(true);
+        let stone = solid_material(2).unwrap();
+        hub.fill_tiles(
+            IVec3::new(1, 2, 3),
+            IVec3::new(1, 2, 3),
+            CellTile::Solid(stone),
+        )
+        .unwrap();
+        hub.fill_tiles(IVec3::new(4, 0, 4), IVec3::new(4, 0, 4), CellTile::Air)
+            .unwrap();
+        // A whole root-uniform node expands to its 4096 cells.
+        hub.fill_tiles(
+            IVec3::new(16, 0, 16),
+            IVec3::new(31, 15, 31),
+            CellTile::Solid(stone),
+        )
+        .unwrap();
+        // A resident cell in the same directory is not a tile.
+        assert!(
+            hub.get_or_admit_cell(IVec3::new(2, 2, 2), IVec3::ZERO, 0)
+                .is_some()
+        );
+
+        let tiles = hub.tile_cells();
+        assert!(tiles.contains(&(IVec3::new(1, 2, 3), CellTile::Solid(stone))));
+        assert!(tiles.contains(&(IVec3::new(4, 0, 4), CellTile::Air)));
+        assert!(tiles.contains(&(IVec3::new(31, 15, 31), CellTile::Solid(stone))));
+        assert!(
+            !tiles.iter().any(|(cell, _)| *cell == IVec3::new(2, 2, 2)),
+            "resident cell must not appear as a tile"
+        );
+        assert_eq!(tiles.len(), 4096 + 2);
+        assert!(hub.has_resident_cells());
+    }
+
+    /// Minimal in-memory `GpuDevice` for flush-path tests: mints handles,
+    /// completes everything immediately, records nothing.
+    #[derive(Clone, Default)]
+    struct FakeDevice {
+        next: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    struct ImmediateCompletion;
+    impl sns_helper::prelude::GpuCompletion for ImmediateCompletion {
+        fn is_complete(&self) -> Result<bool, sns_helper::prelude::GpuError> {
+            Ok(true)
+        }
+        fn wait(&self) -> Result<(), sns_helper::prelude::GpuError> {
+            Ok(())
+        }
+    }
+
+    impl sns_helper::prelude::GpuDevice for FakeDevice {
+        fn create_buffer(
+            &self,
+            _size_bytes: usize,
+            _usage: sns_helper::prelude::GpuBufferUsage,
+        ) -> Result<sns_helper::prelude::GpuBufferHandle, sns_helper::prelude::GpuError> {
+            let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            Ok(sns_helper::prelude::GpuBufferHandle::new(id))
+        }
+
+        fn destroy_buffer(
+            &self,
+            _handle: sns_helper::prelude::GpuBufferHandle,
+        ) -> Result<(), sns_helper::prelude::GpuError> {
+            Ok(())
+        }
+
+        fn upload_buffer(
+            &self,
+            _handle: sns_helper::prelude::GpuBufferHandle,
+            _offset_bytes: usize,
+            _data: &[u8],
+        ) -> Result<Box<dyn sns_helper::prelude::GpuCompletion>, sns_helper::prelude::GpuError>
+        {
+            Ok(Box::new(ImmediateCompletion))
+        }
+
+        fn copy_buffer(
+            &self,
+            _src: sns_helper::prelude::GpuBufferHandle,
+            _src_offset_bytes: usize,
+            _dst: sns_helper::prelude::GpuBufferHandle,
+            _dst_offset_bytes: usize,
+            _size_bytes: usize,
+        ) -> Result<Box<dyn sns_helper::prelude::GpuCompletion>, sns_helper::prelude::GpuError>
+        {
+            Ok(Box::new(ImmediateCompletion))
+        }
+    }
+
+    #[test]
+    fn flush_snapshot_captures_allocations_tiles_and_palette() {
+        use crate::material::allocator::solid_material;
+        use bevy_math::Vec4;
+
+        let mut hub = BrickHub::new();
+        hub.set_external_residency(true);
+        let stone = solid_material(2).unwrap();
+        let resident = IVec3::new(1, 0, 1);
+        let tiled = IVec3::new(2, 0, 2);
+        assert!(hub.get_or_admit_cell(resident, IVec3::ZERO, 0).is_some());
+        hub.fill_tiles(tiled, tiled, CellTile::Solid(stone))
+            .unwrap();
+
+        let device = FakeDevice::default();
+        let snap = hub.flush_snapshot(&device).expect("flush snapshot");
+        assert_eq!(snap.allocations.len(), 1);
+        assert_eq!(snap.allocations[0].0, resident);
+        assert_eq!(
+            snap.tiles.as_slice(),
+            &[(tiled, CellTile::Solid(stone))][..]
+        );
+        assert!(!snap.palette_bytes.is_empty());
+        assert!(!hub.allocations_dirty(), "snapshot clears the dirty flag");
+
+        // Unchanged state: same fingerprint, same tiles Arc.
+        let snap2 = hub.flush_snapshot(&device).expect("flush snapshot");
+        assert_eq!(snap2.allocations_fingerprint, snap.allocations_fingerprint);
+        assert!(std::sync::Arc::ptr_eq(&snap.tiles, &snap2.tiles));
+
+        // A palette mutation changes palette_bytes but not the
+        // allocations fingerprint.
+        hub.material_palette_mut()
+            .add_lambertian(Vec4::new(1.0, 0.0, 0.0, 1.0))
+            .unwrap();
+        let snap3 = hub.flush_snapshot(&device).expect("flush snapshot");
+        assert_eq!(snap3.allocations_fingerprint, snap.allocations_fingerprint);
+        assert_ne!(snap3.palette_bytes, snap.palette_bytes);
+    }
+
+    #[test]
+    fn allocations_fingerprint_golden() {
+        let mut hub = BrickHub::new();
+        assert!(hub.get_or_admit_cell(IVec3::ZERO, IVec3::ZERO, 0).is_some());
+        assert!(
+            hub.get_or_admit_cell(IVec3::new(2, -1, 1), IVec3::ZERO, 0)
+                .is_some()
+        );
+        let allocations = hub.gpu_cell_allocations().unwrap();
+        let fingerprint = allocations_fingerprint(&allocations);
+        // Golden pin: the entry-hash layout must not drift silently
+        // (mesh origin-epoch caching trusts equality across frames).
+        assert_eq!(fingerprint, 0x8724_27d0_b44e_ac04);
+    }
+
+    #[test]
+    fn residency_snapshot_tracks_membership_and_clears_tiles() {
+        use crate::material::allocator::solid_material;
+
+        let mut hub = BrickHub::new();
+        hub.set_external_residency(true);
+        let stone = solid_material(2).unwrap();
+        let resident = IVec3::new(2, 2, 2);
+        let tiled = IVec3::new(5, 0, 5);
+
+        let epoch0 = hub.residency_generation();
+        let snap0 = hub.residency_snapshot();
+        assert_eq!(snap0.epoch, epoch0);
+        assert!(snap0.resident.is_empty());
+        assert!(snap0.tiles.is_empty());
+        // Cached tile Arc is shared while the tile generation is unchanged.
+        assert!(std::sync::Arc::ptr_eq(
+            &snap0.tiles,
+            &hub.residency_snapshot().tiles
+        ));
+
+        assert!(hub.get_or_admit_cell(resident, IVec3::ZERO, 0).is_some());
+        hub.fill_tiles(tiled, tiled, CellTile::Solid(stone))
+            .unwrap();
+        let snap1 = hub.residency_snapshot();
+        assert!(snap1.epoch > epoch0);
+        assert!(snap1.resident.contains(&resident));
+        assert_eq!(
+            snap1.tiles.as_slice(),
+            &[(tiled, CellTile::Solid(stone))][..]
+        );
+
+        // Clearing the tile section removes the tile (resident cells and
+        // their sections are untouched), bumps the epoch, and returns to
+        // an empty tile set.
+        let epoch_before_clear = hub.residency_generation();
+        assert_eq!(hub.clear_tiles_for_section(IVec2::new(5, 5)), 1);
+        assert_eq!(hub.cell_tile(tiled), None);
+        let snap2 = hub.residency_snapshot();
+        assert!(snap2.epoch > epoch_before_clear);
+        assert!(snap2.tiles.is_empty());
+        assert!(snap2.resident.contains(&resident));
+        // Clearing again is a no-op.
+        assert_eq!(hub.clear_tiles_for_section(IVec2::new(5, 5)), 0);
+    }
+
+    #[test]
+    fn clear_tiles_for_section_splits_root_uniform() {
+        use crate::material::allocator::solid_material;
+
+        let mut hub = BrickHub::new();
+        hub.set_external_residency(true);
+        let stone = solid_material(2).unwrap();
+        // Whole node (0,0,0) as one root uniform entry.
+        hub.fill_tiles(
+            IVec3::new(0, 0, 0),
+            IVec3::new(15, 15, 15),
+            CellTile::Solid(stone),
+        )
+        .unwrap();
+        assert_eq!(
+            hub.cell_tile(IVec3::new(3, 7, 3)),
+            Some(CellTile::Solid(stone))
+        );
+
+        // Clearing one column splits the root entry; neighbours keep tiles.
+        assert_eq!(hub.clear_tiles_for_section(IVec2::new(3, 3)), 16);
+        assert_eq!(hub.cell_tile(IVec3::new(3, 0, 3)), None);
+        assert_eq!(hub.cell_tile(IVec3::new(3, 15, 3)), None);
+        assert_eq!(
+            hub.cell_tile(IVec3::new(4, 7, 3)),
+            Some(CellTile::Solid(stone))
+        );
+        assert_eq!(
+            hub.cell_tile(IVec3::new(3, 7, 4)),
+            Some(CellTile::Solid(stone))
+        );
+    }
+
+    #[test]
+    fn tile_generation_bumps_on_fill_and_supersede() {
+        use crate::material::allocator::solid_material;
+
+        let mut hub = BrickHub::new();
+        hub.set_external_residency(true);
+        let stone = solid_material(2).unwrap();
+        let cell = IVec3::new(1, 0, 0);
+
+        let before = hub.tile_generation();
+        hub.fill_tiles(cell, cell, CellTile::Solid(stone)).unwrap();
+        let after_fill = hub.tile_generation();
+        assert!(after_fill > before, "fill_tiles bumps the tile generation");
+
+        // Materializing the tile cell (insert supersedes the slot) bumps again.
+        assert!(hub.get_or_admit_cell(cell, cell, 0).is_some());
+        assert!(
+            hub.tile_generation() > after_fill,
+            "insert superseding a tile bumps the tile generation"
+        );
+    }
+
+    #[test]
     fn edit_cell_reclassifies_density_after_a_post_hoc_edit() {
         let mut hub = BrickHub::new();
         let cell_id = IVec3::ZERO;
         let handle = hub.get_or_admit_cell(cell_id, cell_id, 0).unwrap();
-        let field = crate::sources::Heightfield::new(
+        let field = crate::generation::sources::Heightfield::new(
             sns_helper::prelude::NoiseSettings::new(0.05, 2, 0.5, 2.0),
             1122,
             31.5 * 12.0,

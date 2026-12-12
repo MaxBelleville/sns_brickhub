@@ -1,4 +1,4 @@
-use crate::cpu::index::{IndexKind, RawIndex, StartIndex, UNSET_RAW_INDEX};
+use crate::brickmap::index_grid::{IndexKind, RawIndex, StartIndex, UNSET_RAW_INDEX};
 use bevy_math::prelude::*;
 use bytemuck;
 #[repr(C)]
